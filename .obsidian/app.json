@@ -1,0 +1,7 @@
+{
+  "useMarkdownLinks": false,
+  "attachmentFolderPath": "wiki/media",
+  "newLinkFormat": "shortest",
+  "showFrontmatter": true,
+  "strictLineBreaks": false
+}

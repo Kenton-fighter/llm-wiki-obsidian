@@ -1,0 +1,88 @@
+filters:
+  and:
+    - file.inFolder("wiki")
+    - 'file.ext == "md"'
+    - 'file.name != "PURPOSE"'
+    - 'file.name != "SCHEMA"'
+    - 'file.name != "index"'
+    - 'file.name != "overview"'
+    - 'file.name != "log"'
+    - 'file.name != "review"'
+
+formulas:
+  status_badge: 'if(status == "mature", "已沉淀", if(status == "review", "待审阅", "草稿"))'
+
+properties:
+  title:
+    displayName: "标题"
+  type:
+    displayName: "类型"
+  status:
+    displayName: "状态"
+  tags:
+    displayName: "标签"
+  updated:
+    displayName: "更新时间"
+  sources:
+    displayName: "溯源文档"
+  summary:
+    displayName: "一句话摘要"
+
+views:
+  - type: table
+    name: "全部知识页"
+    order:
+      - file.name
+      - type
+      - formula.status_badge
+      - tags
+      - updated
+      - summary
+  - type: table
+    name: "概念与实体"
+    filters:
+      or:
+        - 'type == "concept"'
+        - 'type == "entity"'
+    order:
+      - file.name
+      - type
+      - formula.status_badge
+      - tags
+      - updated
+      - summary
+  - type: table
+    name: "来源摘要"
+    filters:
+      and:
+        - 'type == "source"'
+    order:
+      - file.name
+      - formula.status_badge
+      - sources
+      - updated
+      - summary
+  - type: table
+    name: "待审阅与草稿"
+    filters:
+      and:
+        - 'status != "mature"'
+    order:
+      - file.name
+      - type
+      - status
+      - updated
+      - summary
+  - type: table
+    name: "综合与问答"
+    filters:
+      or:
+        - 'type == "synthesis"'
+        - 'type == "comparison"'
+        - 'type == "query"'
+    order:
+      - file.name
+      - type
+      - formula.status_badge
+      - updated
+      - summary
