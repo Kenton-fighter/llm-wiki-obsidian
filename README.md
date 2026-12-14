@@ -29,6 +29,39 @@
 5. **开始首次摄取**
    - 将 PDF、DOCX、PPTX、XLSX、EPUB/MOBI、图片或 Markdown 放入 `vault/inbox/`，对 Agent 说：「处理 inbox」。
 
+## 首次使用示例（Windows PowerShell）
+
+完成上面的初始化后，可以用一份资料走通摄取、检索和体检：
+
+1. 将资料放入收件箱：
+   ```powershell
+   Copy-Item "D:\资料\示例.pdf" "vault\inbox\"
+   ```
+2. 在项目根目录打开支持 `AGENTS.md` 和 `.agents/skills/` 的 Agent，对它说：
+   > 处理 inbox
+
+   前 3 次摄取会先给出处理计划；确认后 Agent 才会归档原文、创建知识页并更新索引。
+3. 检查处理状态、检索结果和知识库健康情况：
+   ```powershell
+   $env:PYTHONUTF8 = "1"
+   uv run python engine/scripts/wiki_cli.py status --json
+   uv run python engine/scripts/wiki_cli.py search "示例主题" --verify auto --json
+   uv run python engine/scripts/wiki_cli.py lint --json
+   ```
+
+将“示例主题”替换为资料中的实际问题或关键词。`search --verify auto` 会对数值、法条等需要精确核对的内容回查原文；回答时仍应检查结果中的来源证据。
+
+## 首次索引、模型下载与离线使用
+
+- 默认向量模型是 `jinaai/jina-embeddings-v2-base-zh`。依赖安装（`uv sync`）不会下载模型；首次运行带向量的 `index` 或 `search`，且知识库中已有可索引页面时，`fastembed` 才会下载模型文件，因此这一步需要网络。
+- 模型缓存默认位于项目根目录下的 `.wiki-runtime/models/`（由 `.wiki-vault.json` 中的 `models_dir` 指定），不在 Obsidian Vault 内。缓存存在后，后续索引和检索会复用本地模型。可通过修改 `models_dir` 或设置 `WIKI_MODELS_DIR` 更改缓存位置。
+- 如果当前无法下载模型，可先使用纯文本检索：运行 `uv run python engine/scripts/wiki_cli.py index --no-vector --json`，并在检索时加 `--no-vector`，例如：
+  ```powershell
+  uv run python engine/scripts/wiki_cli.py search "关键词" --no-vector --json
+  ```
+  这会跳过向量检索，仅使用 SQLite FTS5 文本检索；联网后去掉 `--no-vector` 再运行 `index`，即可生成向量索引。
+- 首次索引后可查看 `index --json` 返回的 `search_index.vector_status`：`ready (...)` 表示向量索引已就绪；`unavailable (...)` 表示向量模型不可用，可先用上述 `--no-vector` 方式检索。
+
 ---
 
 ## 核心特性与可靠性设计
