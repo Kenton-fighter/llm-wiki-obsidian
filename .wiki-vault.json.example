@@ -1,0 +1,5 @@
+{
+  "vault_path": "vault",
+  "runtime_dir": ".wiki-runtime",
+  "models_dir": ".wiki-runtime/models"
+}

@@ -6,8 +6,10 @@ import re
 from pathlib import Path
 from typing import Any
 
+from page_gateway import PageGateway, parse_fenced_page, split_frontmatter_exact
 from search_engine import update_search_index
 from vault_ops import (
+    extract_wikilinks,
     iter_content_wiki_pages,
     load_manifest,
     parse_frontmatter,
@@ -17,22 +19,35 @@ from vault_ops import (
     render_frontmatter,
     save_manifest,
     sha256_file,
-    write_text_atomic,
 )
 
 _WIKILINK_TOKEN_RE = re.compile(r"\[\[([^\[\]\n]+)\]\]")
 
 
 def _normalize_rel_source(vault: Path, source_path: str) -> str:
+    vault_res = vault.resolve()
+    raw_sources_root = (vault_res / "raw" / "sources").resolve()
     candidate = Path(source_path)
     if candidate.is_absolute():
-        return rel_posix(candidate, vault)
-    norm = source_path.strip().replace("\\", "/").lstrip("./")
-    if not norm.startswith("raw/sources/"):
-        maybe = vault / "raw" / "sources" / norm
-        if maybe.exists():
-            return rel_posix(maybe, vault)
-    return norm
+        resolved = candidate.resolve()
+    else:
+        norm = source_path.strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if not norm or norm in (".", ".."):
+            raise ValueError(f"安全拒绝：无效的源文件路径：{source_path}")
+        if not norm.startswith("raw/sources/") and not norm.startswith("../"):
+            maybe = (raw_sources_root / norm).resolve()
+            if maybe.exists():
+                resolved = maybe
+            else:
+                resolved = (vault_res / norm).resolve()
+        else:
+            resolved = (vault_res / norm).resolve()
+
+    if not resolved.is_relative_to(raw_sources_root) or resolved == raw_sources_root:
+        raise ValueError(f"安全拒绝：仅允许删除 raw/sources/ 内的源文件，越界路径：{source_path}")
+    return rel_posix(resolved, vault_res)
 
 
 def _clean_dead_wikilinks(body: str, dead_names: set[str]) -> tuple[str, int]:
@@ -83,6 +98,56 @@ def _find_extracted_caches(vault: Path, raw_rel: str, raw_sha: str | None) -> li
         if sf == raw_rel or (raw_sha and esha == raw_sha):
             matches.append(rel_posix(ef, vault))
     return matches
+
+
+def _collect_media_impact(
+    vault: Path,
+    raw_rel: str,
+    delete_page_set: set[str],
+    parsed_pages: list[tuple[Path, str, dict[str, Any], str]],
+) -> tuple[list[str], list[str]]:
+    media_dir = vault / "wiki" / "media"
+    if not media_dir.is_dir():
+        return [], []
+    all_media = {
+        rel_posix(mf, vault): mf
+        for mf in sorted(media_dir.rglob("*"))
+        if mf.is_file() and mf.name != ".gitkeep"
+    }
+    if not all_media:
+        return [], []
+
+    manifest = load_manifest(vault)
+    media_manifest = manifest.get("media") or {}
+    refs_surviving: set[str] = set()
+    refs_deleted: set[str] = set()
+
+    for _, rel, _, body in parsed_pages:
+        embeds = extract_wikilinks(body, include_embeds=True)
+        for emb in embeds:
+            emb_norm = emb.strip().replace("\\", "/")
+            for mrel in all_media:
+                sub = mrel.removeprefix("wiki/media/")
+                if emb_norm.lower() == sub.lower() or Path(emb_norm).name.lower() == Path(mrel).name.lower():
+                    if rel in delete_page_set:
+                        refs_deleted.add(mrel)
+                    else:
+                        refs_surviving.add(mrel)
+
+    media_to_delete: list[str] = []
+    media_retained_shared: list[str] = []
+    for mrel in sorted(all_media):
+        info = media_manifest.get(mrel, {})
+        m_sources = list(info.get("sources") or [])
+        associated = (raw_rel in m_sources) or (mrel in refs_deleted)
+        if not associated:
+            continue
+        remaining_sources = [s for s in m_sources if s != raw_rel]
+        if mrel in refs_surviving or remaining_sources:
+            media_retained_shared.append(mrel)
+        else:
+            media_to_delete.append(mrel)
+    return media_to_delete, media_retained_shared
 
 
 def plan_cascade_delete(vault: Path, source_path: str) -> dict[str, Any]:
@@ -143,17 +208,21 @@ def plan_cascade_delete(vault: Path, source_path: str) -> dict[str, Any]:
 
     delete_path_set = {item["path"] for item in pages_to_delete}
 
-    # Pass 2: scan surviving pages for dead [[wikilinks]] pointing to pages_to_delete
+    # Pass 2: scan surviving pages (AI zone only) for dead [[wikilinks]] pointing to pages_to_delete
     wikilink_cleanups: list[dict[str, Any]] = []
     if dead_names:
         for _, rel, _, body in parsed_pages:
             if rel in delete_path_set:
                 continue
-            _, count = _clean_dead_wikilinks(body, dead_names)
+            if _clean_dead_wikilinks(body, dead_names)[1] == 0:
+                continue
+            parsed_page = parse_fenced_page(body, scheme="heading_eof")
+            _, count = _clean_dead_wikilinks(parsed_page.ai_zone, dead_names)
             if count > 0:
                 wikilink_cleanups.append({"path": rel, "cleaned_links": count})
 
     extracted_caches = _find_extracted_caches(vault, raw_rel, raw_sha)
+    media_to_delete, media_retained_shared = _collect_media_impact(vault, raw_rel, delete_path_set, parsed_pages)
 
     return {
         "apply": False,
@@ -164,6 +233,8 @@ def plan_cascade_delete(vault: Path, source_path: str) -> dict[str, Any]:
         "pages_to_prune_sources": pages_to_prune,
         "wikilink_cleanups": wikilink_cleanups,
         "single_source_retained_pages": single_source_retained,
+        "media_to_delete": media_to_delete,
+        "media_retained_shared": media_retained_shared,
     }
 
 
@@ -176,6 +247,46 @@ def apply_cascade_delete(
     plan = plan_cascade_delete(vault, source_path)
     raw_rel = plan["target_source"]
 
+    delete_path_set = {item["path"] for item in plan["pages_to_delete"]}
+    prune_map = {item["path"]: item["remaining_sources"] for item in plan["pages_to_prune_sources"]}
+    dead_names: set[str] = set()
+    for item in plan["pages_to_delete"]:
+        dead_names.add(Path(item["path"]).stem)
+        dead_names.add(item["title"])
+
+    # Pre-validate and prepare writes ONLY on actually-affected surviving pages BEFORE unlinking anything.
+    gateway = PageGateway(scheme="heading_eof", lock_mode="yaml_canonical", violation_policy="reject")
+    prepared_updates: list[tuple[Path, str, str, dict[str, Any], str]] = []
+    for page in iter_content_wiki_pages(vault):
+        rel = rel_posix(page, vault)
+        if rel in delete_path_set:
+            continue
+        raw_txt = read_text_utf8(page)
+        _, quick_meta, quick_body = split_frontmatter_exact(raw_txt)
+        needs_prune = rel in prune_map
+        maybe_dead = bool(dead_names) and _clean_dead_wikilinks(quick_body, dead_names)[1] > 0
+        if not needs_prune and not maybe_dead:
+            continue
+
+        snap = gateway.read_page(page)
+        _, meta, body = split_frontmatter_exact(snap.raw_text)
+        parsed_body = parse_fenced_page(body, scheme="heading_eof")
+        ai_part = parsed_body.ai_zone
+        human_part = parsed_body.human_zone or ""
+
+        changed = False
+        if needs_prune:
+            meta["sources"] = prune_map[rel]
+            changed = True
+        if dead_names:
+            new_ai, cleaned_n = _clean_dead_wikilinks(ai_part, dead_names)
+            if cleaned_n > 0:
+                ai_part = new_ai
+                changed = True
+        if changed:
+            new_body = f"{ai_part}{human_part}" if human_part else ai_part
+            prepared_updates.append((page, rel, snap.canonical_sha256, meta, new_body))
+
     # 1. Delete exclusive source summary pages
     deleted_pages: list[str] = []
     for item in plan["pages_to_delete"]:
@@ -184,32 +295,18 @@ def apply_cascade_delete(
             target.unlink()
             deleted_pages.append(item["path"])
 
-    # 2. Prune sources[] and clean dead wikilinks on surviving pages
-    prune_map = {item["path"]: item["remaining_sources"] for item in plan["pages_to_prune_sources"]}
-    dead_names: set[str] = set()
-    for item in plan["pages_to_delete"]:
-        dead_names.add(Path(item["path"]).stem)
-        dead_names.add(item["title"])
-
+    # 2. Prune sources[] and clean dead wikilinks on surviving pages via PageGateway (protecting human fence)
     updated_pages: list[str] = []
-    for page in iter_content_wiki_pages(vault):
-        rel = rel_posix(page, vault)
-        raw_txt = read_text_utf8(page)
-        meta, body = parse_frontmatter(raw_txt)
-        changed = False
-        if rel in prune_map:
-            meta["sources"] = prune_map[rel]
-            changed = True
-        if dead_names:
-            new_body, cleaned_n = _clean_dead_wikilinks(body, dead_names)
-            if cleaned_n > 0:
-                body = new_body
-                changed = True
-        if changed:
-            write_text_atomic(page, render_frontmatter(meta, body))
-            updated_pages.append(rel)
+    for page, rel, expected_sha, meta, new_body in prepared_updates:
+        gateway.write_page(
+            page,
+            render_frontmatter(meta, new_body),
+            expected_hash=expected_sha,
+            allow_shrink=True,
+        )
+        updated_pages.append(rel)
 
-    # 3. Delete raw source and extracted cache
+    # 3. Delete raw source, extracted cache, and exclusive media files (preserving shared media)
     deleted_files: list[str] = []
     raw_abs = vault / raw_rel
     if raw_abs.is_file():
@@ -221,11 +318,30 @@ def apply_cascade_delete(
             cache_abs.unlink()
             deleted_files.append(cache_rel)
 
+    media_dir = vault / "wiki" / "media"
+    deleted_media: list[str] = []
+    for mrel in plan.get("media_to_delete", []):
+        m_abs = vault / mrel
+        if m_abs.is_file():
+            m_abs.unlink()
+            deleted_media.append(mrel)
+            parent = m_abs.parent
+            if parent != media_dir and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+
     # 4. Update manifest, index, and search index
     manifest = load_manifest(vault)
     if raw_rel in manifest.get("sources", {}):
         del manifest["sources"][raw_rel]
-        save_manifest(vault, manifest)
+    media_manifest = manifest.get("media") or {}
+    for mrel in deleted_media:
+        media_manifest.pop(mrel, None)
+    for mrel in plan.get("media_retained_shared", []):
+        if mrel in media_manifest:
+            media_manifest[mrel]["sources"] = [s for s in media_manifest[mrel].get("sources", []) if s != raw_rel]
+    if media_manifest:
+        manifest["media"] = media_manifest
+    save_manifest(vault, manifest)
 
     index_res = rebuild_index(vault)
     search_res = update_search_index(vault, use_vector=use_vector)
@@ -236,6 +352,7 @@ def apply_cascade_delete(
         "deleted_pages": deleted_pages,
         "updated_pages": updated_pages,
         "deleted_files": deleted_files,
+        "deleted_media": deleted_media,
         "index": index_res,
         "search_index": search_res,
     }

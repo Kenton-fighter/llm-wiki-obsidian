@@ -10,18 +10,22 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from graph_engine import expand_from_seeds
+from graph_engine import build_graph, expand_from_seeds
 from vault_ops import (
     iter_content_wiki_pages,
     parse_frontmatter,
     read_text_utf8,
     rel_posix,
+    resolve_models_dir,
+    resolve_runtime_dir,
     sha256_text,
 )
 
-DEFAULT_MODEL = "BAAI/bge-small-zh-v1.5"
+DEFAULT_MODEL = os.environ.get("WIKI_EMBED_MODEL", "jinaai/jina-embeddings-v2-base-zh")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_WORD_RE = re.compile(r"[a-z0-9_]+")
+_UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212]")
+_PAGE_MARKER_RE = re.compile(r"<!--\s*page\s+(\d+)\s*-->")
 
 
 class Embedder(Protocol):
@@ -50,6 +54,14 @@ class FastEmbedder:
             if self.cache_dir is not None:
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 kwargs["cache_dir"] = str(self.cache_dir)
+                # Prefer offline loading if model directory already exists locally
+                safe_repo = "models--" + self.model_name.replace("/", "--")
+                if (self.cache_dir / safe_repo).is_dir():
+                    try:
+                        self._model = TextEmbedding(**kwargs, local_files_only=True)
+                        return self._model
+                    except Exception:
+                        pass
             self._model = TextEmbedding(**kwargs)
         return self._model
 
@@ -62,23 +74,32 @@ class FastEmbedder:
         norms = np.where(norms == 0, 1.0, norms)
         return vecs / norms
 
+    def embed_query(self, query: str) -> np.ndarray:
+        model = self._ensure_loaded()
+        if hasattr(model, "query_embed"):
+            vec = np.asarray(next(iter(model.query_embed([query]))), dtype=np.float32)
+        else:
+            vec = np.asarray(next(iter(model.embed([query]))), dtype=np.float32)
+        norm = float(np.linalg.norm(vec))
+        return vec / norm if norm > 0 else vec
+
 
 def tokenize_cjk_en(text: str) -> str:
-    """Produce space-separated lowercase English tokens and CJK unigrams/bigrams for FTS5."""
-    lowered = text.lower()
+    """Produce lowercase ASCII words and CJK bigrams (unigram only for 1-char runs) for FTS5."""
+    normalized = _UNICODE_DASH_RE.sub("-", text).lower()
     tokens: list[str] = []
-    tokens.extend(_ASCII_WORD_RE.findall(lowered))
-    for run in _CJK_RUN_RE.findall(lowered):
-        chars = list(run)
-        tokens.extend(chars)
-        for i in range(len(chars) - 1):
-            tokens.append(chars[i] + chars[i + 1])
+    tokens.extend(_ASCII_WORD_RE.findall(normalized))
+    for run in _CJK_RUN_RE.findall(normalized):
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            for i in range(len(run) - 1):
+                tokens.append(run[i : i + 2])
     return " ".join(tokens)
 
 
 def _db_path(vault: Path) -> Path:
-    rt = vault / ".wiki-runtime"
-    rt.mkdir(parents=True, exist_ok=True)
+    rt = resolve_runtime_dir(vault)
     return rt / "search.db"
 
 
@@ -116,6 +137,36 @@ def _connect(vault: Path) -> sqlite3.Connection:
     return conn
 
 
+def _split_extracted_sections(body: str, max_chars: int = 2000) -> list[str]:
+    """Split long markerless extracted text along paragraph/heading boundaries."""
+    clean = body.strip()
+    if len(clean) <= max_chars:
+        return [clean] if clean else []
+    blocks = [b.strip() for b in re.split(r"\n{2,}", clean) if b.strip()]
+    sections: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for blk in blocks:
+        is_heading = blk.startswith("#")
+        if cur and ((cur_len + len(blk) + 2 > max_chars) or (is_heading and cur_len >= max_chars // 2)):
+            sections.append("\n\n".join(cur))
+            cur = []
+            cur_len = 0
+        if len(blk) > max_chars:
+            if cur:
+                sections.append("\n\n".join(cur))
+                cur = []
+                cur_len = 0
+            for start in range(0, len(blk), max_chars):
+                sections.append(blk[start : start + max_chars])
+        else:
+            cur.append(blk)
+            cur_len += len(blk) + 2
+    if cur:
+        sections.append("\n\n".join(cur))
+    return sections
+
+
 def _collect_indexable_docs(vault: Path) -> list[dict[str, str]]:
     docs: list[dict[str, str]] = []
 
@@ -124,11 +175,14 @@ def _collect_indexable_docs(vault: Path) -> list[dict[str, str]]:
         meta, body = parse_frontmatter(raw)
         tags_raw = meta.get("tags") or []
         tags_str = ", ".join(str(t) for t in tags_raw) if isinstance(tags_raw, list) else str(tags_raw)
+        aliases_raw = meta.get("aliases") or []
+        aliases_str = " ".join(str(a) for a in aliases_raw) if isinstance(aliases_raw, list) else str(aliases_raw)
         docs.append({
             "path": rel_posix(page, vault),
             "title": str(meta.get("title") or page.stem).strip(),
             "doc_type": str(meta.get("type") or page.parent.name).strip().lower(),
             "tags": tags_str,
+            "aliases": aliases_str,
             "summary": str(meta.get("summary") or "").strip(),
             "content": body.strip(),
             "sha256": sha256_text(raw),
@@ -141,17 +195,59 @@ def _collect_indexable_docs(vault: Path) -> list[dict[str, str]]:
         for ext_file in sorted(extracted_dir.glob("*.md")):
             raw = read_text_utf8(ext_file)
             meta, body = parse_frontmatter(raw)
-            docs.append({
-                "path": rel_posix(ext_file, vault),
-                "title": Path(str(meta.get("source_file") or ext_file.stem)).name,
-                "doc_type": "extracted",
-                "tags": "",
-                "summary": "",
-                "content": body.strip(),
-                "sha256": sha256_text(raw),
-                "scope": "extracted",
-                "updated": str(meta.get("extracted_at") or "").strip(),
-            })
+            rel_ext = rel_posix(ext_file, vault)
+            src_name = Path(str(meta.get("source_file") or ext_file.stem)).name
+            ext_at = str(meta.get("extracted_at") or "").strip()
+            body_clean = body.strip()
+
+            markers = list(_PAGE_MARKER_RE.finditer(body_clean))
+            if markers:
+                for i, m in enumerate(markers):
+                    pno = int(m.group(1))
+                    start = m.end()
+                    end = markers[i + 1].start() if i + 1 < len(markers) else len(body_clean)
+                    piece = re.sub(r"\s*---\s*$", "", body_clean[start:end].strip()).strip()
+                    if not piece:
+                        continue
+                    docs.append({
+                        "path": f"{rel_ext}#p{pno}",
+                        "title": f"{src_name} (p.{pno})",
+                        "doc_type": "extracted",
+                        "tags": "",
+                        "aliases": "",
+                        "summary": "",
+                        "content": piece,
+                        "sha256": sha256_text(f"{pno}\x00{piece}"),
+                        "scope": "extracted",
+                        "updated": ext_at,
+                    })
+            elif len(body_clean) > 2500:
+                for s_idx, piece in enumerate(_split_extracted_sections(body_clean, max_chars=2000), start=1):
+                    docs.append({
+                        "path": f"{rel_ext}#s{s_idx}",
+                        "title": f"{src_name} (sec.{s_idx})",
+                        "doc_type": "extracted",
+                        "tags": "",
+                        "aliases": "",
+                        "summary": "",
+                        "content": piece,
+                        "sha256": sha256_text(f"{s_idx}\x00{piece}"),
+                        "scope": "extracted",
+                        "updated": ext_at,
+                    })
+            else:
+                docs.append({
+                    "path": rel_ext,
+                    "title": src_name,
+                    "doc_type": "extracted",
+                    "tags": "",
+                    "aliases": "",
+                    "summary": "",
+                    "content": body_clean,
+                    "sha256": sha256_text(raw),
+                    "scope": "extracted",
+                    "updated": ext_at,
+                })
 
     return docs
 
@@ -161,6 +257,7 @@ def update_search_index(
     use_vector: bool = True,
     rebuild: bool = False,
     embedder: Embedder | None = None,
+    model_name: str | None = None,
 ) -> dict[str, Any]:
     """Incrementally update SQLite FTS5 and optional fastembed vector embeddings."""
     docs = _collect_indexable_docs(vault)
@@ -208,7 +305,7 @@ def update_search_index(
                 "INSERT INTO docs_fts(path, title_tokens, body_tokens) VALUES (?, ?, ?)",
                 (
                     d["path"],
-                    tokenize_cjk_en(f"{d['title']} {d['tags']}"),
+                    tokenize_cjk_en(f"{d['title']} {d.get('aliases', '')} {d['tags']}"),
                     tokenize_cjk_en(f"{d['summary']} {d['content']}"),
                 ),
             )
@@ -217,20 +314,23 @@ def update_search_index(
         vector_status = "disabled"
         embedded_count = 0
         if use_vector and docs:
-            active_embedder = embedder or FastEmbedder(cache_dir=vault / ".wiki-runtime" / "models")
-            model_name = active_embedder.model_name
+            active_embedder = embedder or FastEmbedder(
+                model_name=model_name or DEFAULT_MODEL,
+                cache_dir=resolve_models_dir(vault),
+            )
+            active_model = active_embedder.model_name
             vec_existing = {
                 row["path"]: (row["sha256"], row["model"])
                 for row in conn.execute("SELECT path, sha256, model FROM doc_vectors").fetchall()
             }
             to_embed = [
                 d for d in docs
-                if vec_existing.get(d["path"]) != (d["sha256"], model_name)
+                if vec_existing.get(d["path"]) != (d["sha256"], active_model)
             ]
             if to_embed:
                 try:
                     texts = [
-                        f"{d['title']}\n{d['summary']}\n{d['content'][:3000]}"
+                        f"{d['title']}\n{d['summary']}\n{d['content'][:8000]}"
                         for d in to_embed
                     ]
                     matrix = active_embedder.embed(texts)
@@ -241,16 +341,18 @@ def update_search_index(
                             INSERT OR REPLACE INTO doc_vectors(path, sha256, model, dim, vec)
                             VALUES (?, ?, ?, ?, ?)
                             """,
-                            (d["path"], d["sha256"], model_name, int(vec_f32.shape[0]), vec_f32.tobytes()),
+                            (d["path"], d["sha256"], active_model, int(vec_f32.shape[0]), vec_f32.tobytes()),
                         )
                     embedded_count = len(to_embed)
-                    vector_status = f"ready ({model_name})"
+                    vector_status = f"ready ({active_model})"
                 except Exception as exc:  # pragma: no cover - network/offline fallback
                     vector_status = f"unavailable ({exc})"
             else:
-                vector_status = f"ready ({model_name})"
+                vector_status = f"ready ({active_model})"
 
         conn.commit()
+        if any(d["scope"] == "wiki" for d in docs):
+            build_graph(vault)
         return {
             "total_indexed": len(docs),
             "fts_updated": updated_count,
@@ -291,7 +393,7 @@ def _fts_search(conn: sqlite3.Connection, query: str, scope: str, limit: int) ->
     if not tokens:
         return []
     # Deduplicate while preserving order; limit terms for clean FTS5 OR matching
-    unique_tokens = list(dict.fromkeys(tokens))[:24]
+    unique_tokens = list(dict.fromkeys(tokens))[:64]
     fts_expr = " OR ".join(f'"{t}"' for t in unique_tokens)
 
     scope_clause = "" if scope == "all" else "AND d.scope = ?"
@@ -302,7 +404,7 @@ def _fts_search(conn: sqlite3.Connection, query: str, scope: str, limit: int) ->
 
     sql = f"""
         SELECT d.path, d.title, d.doc_type, d.summary, d.content, d.scope,
-               bm25(docs_fts, 2.0, 1.0) AS bm25_score
+               bm25(docs_fts, 0.0, 2.0, 1.0) AS bm25_score
         FROM docs_fts
         JOIN docs d ON d.path = docs_fts.path
         WHERE docs_fts MATCH ? {scope_clause}
@@ -351,7 +453,7 @@ def _vector_search(
         return [], "empty"
 
     try:
-        q_vec = embedder.embed([query])[0]
+        q_vec = embedder.embed_query(query) if hasattr(embedder, "embed_query") else embedder.embed([query])[0]
     except Exception as exc:  # pragma: no cover
         return [], f"unavailable ({exc})"
 
@@ -387,6 +489,7 @@ def hybrid_search(
     scope: str = "wiki",
     max_chars: int = 4000,
     embedder: Embedder | None = None,
+    model_name: str | None = None,
 ) -> dict[str, Any]:
     """Run FTS5 + fastembed vector RRF hybrid search and 2-hop graph expansion.
 
@@ -397,15 +500,18 @@ def hybrid_search(
         doc_count = conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
         if doc_count == 0:
             conn.close()
-            update_search_index(vault, use_vector=use_vector, embedder=embedder)
+            update_search_index(vault, use_vector=use_vector, embedder=embedder, model_name=model_name)
             conn = _connect(vault)
 
-        fetch_n = max(top_k * 2, 16)
+        fetch_n = max(top_k * 3, 24)
         fts_hits = _fts_search(conn, query, scope=scope, limit=fetch_n)
         vec_hits: list[dict[str, Any]] = []
         vector_status = "disabled"
         if use_vector:
-            active_embedder = embedder or FastEmbedder(cache_dir=vault / ".wiki-runtime" / "models")
+            active_embedder = embedder or FastEmbedder(
+                model_name=model_name or DEFAULT_MODEL,
+                cache_dir=resolve_models_dir(vault),
+            )
             vec_hits, vector_status = _vector_search(
                 conn, query, scope=scope, limit=fetch_n, embedder=active_embedder
             )
@@ -445,7 +551,20 @@ def hybrid_search(
         entry["score"] += 1.0 / (rrf_k + rank)
         entry["signals"].append(f"vec#{rank}({item['vector_score']:.2f})")
 
-    ranked = sorted(merged.values(), key=lambda x: x["score"], reverse=True)[:top_k]
+    ranked_all = sorted(merged.values(), key=lambda x: x["score"], reverse=True)
+    if scope in ("extracted", "all"):
+        ranked: list[dict[str, Any]] = []
+        per_base_count: dict[str, int] = {}
+        for item in ranked_all:
+            base_path = item["path"].split("#", 1)[0]
+            if per_base_count.get(base_path, 0) >= 3:
+                continue
+            per_base_count[base_path] = per_base_count.get(base_path, 0) + 1
+            ranked.append(item)
+            if len(ranked) >= top_k:
+                break
+    else:
+        ranked = ranked_all[:top_k]
 
     graph_neighbors: list[dict[str, Any]] = []
     if use_graph and scope != "extracted" and ranked:
@@ -459,7 +578,7 @@ def hybrid_search(
         snippet = item["summary"] or _build_snippet(item["content"], query, limit=160)
         if len(snippet) > 160:
             snippet = snippet[:157] + "…"
-        card = {
+        card: dict[str, Any] = {
             "path": item["path"],
             "title": item["title"],
             "type": item["type"],
@@ -467,6 +586,9 @@ def hybrid_search(
             "signals": item["signals"],
             "snippet": snippet,
         }
+        pm = re.search(r"#p(\d+)$", item["path"])
+        if pm:
+            card["page"] = int(pm.group(1))
         card_size = len(card["path"]) + len(card["title"]) + len(card["snippet"]) + 40
         if cards and used_chars + card_size > max_chars:
             break

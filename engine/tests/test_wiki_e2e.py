@@ -94,6 +94,7 @@ def _write_wiki_page(
     body: str,
     status: str = "mature",
     summary: str = "",
+    tags: list[str] | None = None,
 ) -> Path:
     p = vault / rel_path
     meta = {
@@ -102,7 +103,7 @@ def _write_wiki_page(
         "status": status,
         "created": "2026-12-12",
         "updated": "2026-12-12",
-        "tags": ["domain/test"],
+        "tags": tags if tags is not None else ["领域/测试"],
         "sources": sources,
         "aliases": [],
         "summary": summary or f"{title} 的核心摘要",
@@ -189,11 +190,14 @@ def test_multiformat_extraction_and_cache(tmp_path: Path) -> None:
     md_path = inbox / "随手记.md"
     md_path.write_text("# 随手记\n\n本地优先知识管理。\n", encoding="utf-8")
 
-    # Run extractions
-    res_pdf = extract_file(pdf_path, vault, use_ocr=True)
+    # Run extractions (no raw images auto-dumped to wiki/media/; figure pages flagged)
+    res_pdf = extract_file(pdf_path, vault, use_ocr=True, render_pages=[2])
     assert not res_pdf["cache_hit"]
     assert "Local Python LLM Wiki Architecture" in (vault / res_pdf["extracted_path"]).read_text(encoding="utf-8")
-    assert len(res_pdf["media_files"]) >= 1
+    assert res_pdf["media_files"] == []
+    assert not list((vault / "wiki" / "media").glob("*/*"))
+    assert 1 in res_pdf["detected_figure_pages"] or 2 in res_pdf["detected_figure_pages"]
+    assert len(res_pdf["rendered_pages"]) == 1 and "review-renders" in res_pdf["rendered_pages"][0]
     assert 2 in res_pdf["ocr_pages"] or "OCR" in (vault / res_pdf["extracted_path"]).read_text(encoding="utf-8") or res_pdf["char_count"] > 20
 
     # Cache hit check
@@ -394,3 +398,227 @@ def test_cli_status_subprocess(tmp_path: Path) -> None:
     payload = json.loads(proc.stdout)
     assert payload["calibration"]["calibration_mode"] is True
     assert payload["wiki_page_count"] == 0
+
+
+def test_parentheses_pdf_page_markers_cjk_join_and_md_frontmatter(tmp_path: Path) -> None:
+    vault = _make_vault(tmp_path)
+    inbox = vault / "inbox"
+
+    # PNG embedded into PDF whose filename contains parentheses
+    png_path = inbox / "fig.png"
+    img = Image.new("RGB", (320, 100), "white")
+    ImageDraw.Draw(img).text((20, 40), "TEST IMG", fill="black")
+    img.save(png_path)
+
+    pdf_path = inbox / "测试公文(OCR)(1).pdf"
+    pdf_doc = fitz.open()
+    p1 = pdf_doc.new_page()
+    p1.insert_text((72, 72), "First page summary\nLine two.")
+    p1.insert_image(fitz.Rect(72, 120, 260, 180), filename=str(png_path))
+    p2 = pdf_doc.new_page()
+    p2.insert_text((72, 72), "Second page details\nPage 2 marker.")
+    pdf_doc.save(str(pdf_path))
+    pdf_doc.close()
+
+    res_pdf = extract_file(pdf_path, vault, use_ocr=True)
+    ext_txt = (vault / res_pdf["extracted_path"]).read_text(encoding="utf-8")
+    assert "<!-- page 1 -->" in ext_txt
+    assert "<!-- page 2 -->" in ext_txt
+    assert res_pdf["recommended_mode"] == "single_step"
+
+    # DOCX table cell with newline between Chinese chars should join cleanly without intra-word space
+    docx_path = inbox / "指标表.docx"
+    d = Document()
+    tbl = d.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "指标"
+    tbl.cell(0, 1).text = "计算\n公式"
+    tbl.cell(1, 0).text = "医院感染\n管理"
+    tbl.cell(1, 1).text = "比率"
+    d.save(str(docx_path))
+    res_docx = extract_file(docx_path, vault, use_ocr=False)
+    docx_txt = (vault / res_docx["extracted_path"]).read_text(encoding="utf-8")
+    assert "计算公式" in docx_txt
+    assert "医院感染管理" in docx_txt
+
+    # Web-clipped Markdown with existing frontmatter must not get double frontmatter fences
+    clip_path = inbox / "clip.md"
+    clip_path.write_text("---\ntitle: Clip Title\nsource: https://example.com\n---\n\nClip body text.\n", encoding="utf-8")
+    res_clip = extract_file(clip_path, vault, use_ocr=False)
+    clip_ext = (vault / res_clip["extracted_path"]).read_text(encoding="utf-8")
+    assert clip_ext.count("\n---\n") == 1
+    assert "original_title: Clip Title" in clip_ext
+    assert "Clip body text." in clip_ext
+
+
+def test_fts5_bm25_weights_long_cjk_query_aliases_and_page_index(tmp_path: Path) -> None:
+    vault = _make_vault(tmp_path)
+    (vault / "raw" / "sources" / "src1.pdf").write_text("stub", encoding="utf-8")
+    (vault / "raw" / "sources" / "src2.pdf").write_text("stub", encoding="utf-8")
+
+    # Title hit vs body hit for bm25(docs_fts, 0.0, 2.0, 1.0)
+    _write_wiki_page(
+        vault,
+        "wiki/concepts/title_hit.md",
+        title="四级手术管理",
+        ptype="concept",
+        sources=["raw/sources/src1.pdf"],
+        body="普通说明正文内容。",
+        summary="核心说明",
+    )
+    _write_wiki_page(
+        vault,
+        "wiki/concepts/body_hit.md",
+        title="通用质控汇总",
+        ptype="concept",
+        sources=["raw/sources/src2.pdf"],
+        body="其中包含四级手术管理的具体规定。",
+        summary="汇总页面",
+    )
+    # Alias & long >24 unique CJK query test
+    p_alias = vault / "wiki" / "concepts" / "别名靶标.md"
+    write_text_atomic(
+        p_alias,
+        render_frontmatter(
+            {
+                "title": "肺栓塞评估工具",
+                "type": "concept",
+                "status": "review",
+                "created": "2026-12-12",
+                "updated": "2026-12-12",
+                "tags": ["domain/test"],
+                "sources": ["raw/sources/src1.pdf"],
+                "aliases": ["sPESI简化评分"],
+                "summary": "危险分层工具",
+            },
+            "患者血压与氧饱和度达到高危阈值时需立即处理，静脉血栓栓塞症预防规范要求二十四小时内完成出血风险评估。",
+        ),
+    )
+
+    # Paged extracted file should index as #p1 and #p2
+    (vault / "raw" / "extracted" / "doc-12345678.md").write_text(
+        render_frontmatter(
+            {"source_file": "raw/sources/src1.pdf", "sha256": "abc"},
+            "<!-- page 1 -->\n\n第一页目录概要。\n\n---\n\n<!-- page 2 -->\n\n第二页明确指出急会诊十分钟内到达现场。",
+        ),
+        encoding="utf-8",
+    )
+
+    update_search_index(vault, use_vector=False, rebuild=True)
+
+    # 1. Title hit must outrank body hit
+    res_title = hybrid_search(vault, "四级手术管理", use_vector=False, use_graph=False)
+    assert res_title["results"][0]["path"] == "wiki/concepts/title_hit.md"
+
+    # 2. Alias lookup
+    res_alias = hybrid_search(vault, "sPESI简化评分", use_vector=False, use_graph=False)
+    assert res_alias["results"][0]["path"] == "wiki/concepts/别名靶标.md"
+
+    # 3. Long (>24 unique CJK chars) query must retain bigrams at the tail
+    long_q = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥天干地支二十四小时出血风险评估"
+    res_long = hybrid_search(vault, long_q, use_vector=False, use_graph=False)
+    assert res_long["results"][0]["path"] == "wiki/concepts/别名靶标.md"
+
+    # 4. Paged extracted search returns #p2 and page=2
+    res_ext = hybrid_search(vault, "急会诊十分钟", scope="extracted", use_vector=False, use_graph=False)
+    assert res_ext["results"][0]["path"].endswith("#p2")
+    assert res_ext["results"][0]["page"] == 2
+
+
+def test_graph_decay_cache_idempotent_index_archive_sync_and_strict_lint(tmp_path: Path) -> None:
+    vault = _make_vault(tmp_path)
+
+    # 1. archive_inbox syncs raw/extracted source_file
+    inbox_f = vault / "inbox" / "policy.md"
+    inbox_f.write_text("急会诊与查对规范。", encoding="utf-8")
+    ext_res = extract_file(inbox_f, vault, use_ocr=False)
+    arch_res = archive_inbox(vault)
+    assert len(arch_res["updated_extracted_caches"]) == 1
+    ext_meta, _ = (
+        __import__("vault_ops").parse_frontmatter((vault / ext_res["extracted_path"]).read_text(encoding="utf-8"))
+    )
+    assert ext_meta["source_file"] == "raw/sources/policy.md"
+
+    # 2. Graph 2-hop scores strictly decay (< 1-hop <= 0.5) & graph cache is created
+    (vault / "raw" / "sources" / "s1.md").write_text("s1", encoding="utf-8")
+    (vault / "raw" / "sources" / "s2.md").write_text("s2", encoding="utf-8")
+    _write_wiki_page(vault, "wiki/sources/seed.md", title="种子", ptype="source", sources=["raw/sources/s1.md"], body="连接 [[一跳页]]。")
+    _write_wiki_page(vault, "wiki/concepts/hop1.md", title="一跳页", ptype="concept", sources=["raw/sources/s1.md", "raw/sources/s2.md"], body="连接 [[二跳页]]。")
+    _write_wiki_page(vault, "wiki/concepts/hop2.md", title="二跳页", ptype="concept", sources=["raw/sources/s2.md"], body="仅二跳关联。")
+
+    nbrs = expand_from_seeds(vault, ["wiki/sources/seed.md"], max_hops=2, top_n=5)
+    assert (vault / ".wiki-runtime" / "graph_cache.json").is_file()
+    by_p = {n["path"]: n["graph_score"] for n in nbrs}
+    assert by_p["wiki/concepts/hop1.md"] > by_p["wiki/concepts/hop2.md"]
+    assert by_p["wiki/concepts/hop1.md"] <= 0.5
+
+    # 3. rebuild_index idempotency (second call returns unchanged=True)
+    idx1 = rebuild_index(vault)
+    idx2 = rebuild_index(vault)
+    assert idx1["sha256"] == idx2["sha256"]
+    assert idx2["unchanged"] is True
+
+    # 4. Strict lint catches missing_source_files, broken_embeds, synthesis provenance, and allows AI mature + Chinese tags
+    _write_wiki_page(
+        vault,
+        "wiki/synthesis/bad_syn.md",
+        title="问题综述",
+        ptype="synthesis",
+        sources=["raw/sources/不存在.pdf"],
+        status="mature",
+        body="引用不存在的图 ![[missing_diagram.png]] 与 [[hop2]]。",
+    )
+    _write_wiki_page(
+        vault,
+        "wiki/concepts/ai_mature_zh.md",
+        title="AI自主成熟中文标签页",
+        ptype="concept",
+        sources=["raw/sources/s1.md"],
+        status="mature",
+        tags=["领域/通用工程", "专题/核心规范"],
+        body="关联 [[一跳页]]。",
+    )
+    lint = run_lint(vault)
+    assert not lint["healthy"]
+    assert any(x["missing_source"] == "raw/sources/不存在.pdf" for x in lint["missing_source_files"])
+    assert any(x["target"] == "missing_diagram.png" for x in lint["broken_embeds"])
+    assert any(x["path"] == "wiki/synthesis/bad_syn.md" for x in lint["synthesis_provenance_warnings"])
+    assert "unreviewed_mature_pages" not in lint
+    assert not any(w["path"] == "wiki/concepts/ai_mature_zh.md" for w in lint["schema_warnings"])
+    assert not any(m["path"] == "wiki/concepts/ai_mature_zh.md" for m in lint["missing_frontmatter"])
+
+
+def test_disk_sha_fallback_dedup_renamed_extract_cache_and_bounds(tmp_path: Path) -> None:
+    """L4/L5/L9: Rebuild runtime manifest does not break dedup, renamed same-SHA reuses cache, outside paths fail."""
+    import pytest
+    from vault_ops import manifest_path
+
+    vault = _make_vault(tmp_path)
+    p1 = vault / "inbox" / "doc_orig.md"
+    p1.write_text("# Same Document\n\nThreshold = 42 min.\n", encoding="utf-8")
+
+    e1 = extract_file(p1, vault, use_ocr=False)
+    arch1 = archive_inbox(vault)
+    assert len(arch1["archived"]) == 1
+
+    # Wipe runtime manifest.json (simulate fresh clone / runtime rebuild) -> disk SHA scan must still dedup
+    manifest_path(vault).unlink()
+    p2 = vault / "inbox" / "doc_renamed.md"
+    p2.write_text("# Same Document\n\nThreshold = 42 min.\n", encoding="utf-8")
+
+    # L5: renamed same-SHA file hits original extracted cache
+    e2 = extract_file(p2, vault, use_ocr=False)
+    assert e2["cache_hit"] is True
+    assert e2["extracted_path"] == e1["extracted_path"]
+
+    # L4: archive_inbox skips duplicate via disk SHA-256 fallback even with missing manifest
+    arch2 = archive_inbox(vault)
+    assert arch2["archived"] == []
+    assert len(arch2["skipped_duplicates"]) == 1
+
+    # L9: out-of-bounds extract / archive rejected cleanly
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside", encoding="utf-8")
+    with pytest.raises(ValueError, match="Vault"):
+        extract_file(outside, vault, use_ocr=False)
+    with pytest.raises(ValueError, match="Vault"):
+        archive_inbox(vault, target_files=[outside])

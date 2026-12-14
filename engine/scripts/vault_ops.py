@@ -43,6 +43,10 @@ class ConflictError(RuntimeError):
     """Raised when an atomic write detects an external modification via SHA-256 mismatch."""
 
 
+class VaultResolutionError(FileNotFoundError):
+    """Raised when a valid Obsidian LLM Wiki vault root cannot be resolved (fail-closed)."""
+
+
 def now_iso_local() -> str:
     """Return local ISO-8601 timestamp up to seconds."""
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -55,7 +59,10 @@ def today_str() -> str:
 
 def rel_posix(path: Path, root: Path) -> str:
     """Return POSIX-style relative path even on Windows."""
-    return path.resolve().relative_to(root.resolve()).as_posix()
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.resolve().relative_to(root.resolve()).as_posix()
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -77,19 +84,97 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def find_vault_root(start: Path | None = None) -> Path:
-    """Resolve the vault root containing AGENTS.md or wiki/SCHEMA.md."""
+_RUNTIME_OVERRIDE: Path | None = None
+
+
+def is_valid_vault_root(candidate: Path) -> bool:
+    """Return True if candidate is a valid Vault root (strictly requires wiki/SCHEMA.md)."""
+    return (candidate / "wiki" / "SCHEMA.md").is_file()
+
+
+def _load_vault_pointer(base: Path) -> dict[str, Any] | None:
+    """Read optional .wiki-vault.json pointer file if present under base."""
+    ptr = base / ".wiki-vault.json"
+    if not ptr.is_file():
+        return None
+    try:
+        data = json.loads(ptr.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError) as exc:
+        raise VaultResolutionError(f"指针文件解析失败（{ptr}）：{exc}") from exc
+
+
+def _resolve_pointer_entry(base: Path) -> tuple[Path, dict[str, Any]] | None:
+    """Read and resolve .wiki-vault.json under base, returning (resolved_vault, cfg)."""
+    cfg = _load_vault_pointer(base)
+    if not cfg or not cfg.get("vault_path"):
+        return None
+    raw_vp = Path(str(cfg["vault_path"])).expanduser()
+    vp = (base / raw_vp).resolve() if not raw_vp.is_absolute() else raw_vp.resolve()
+    return vp, cfg
+
+
+def resolve_vault_root(
+    cli_vault: str | None = None,
+    *,
+    start: Path | None = None,
+    engine_root: Path | None = None,
+) -> Path:
+    """Resolve Vault root fail-closed: --vault > WIKI_VAULT > .wiki-vault.json (CWD/ancestors) > CWD upward > engine .wiki-vault.json."""
+    if cli_vault:
+        p = Path(cli_vault).expanduser().resolve()
+        if not is_valid_vault_root(p):
+            raise VaultResolutionError(f"--vault 指定路径不是合法知识库（缺少 wiki/SCHEMA.md）：{p}")
+        return p
+
+    env_vault = os.environ.get("WIKI_VAULT", "").strip()
+    if env_vault:
+        p = Path(env_vault).expanduser().resolve()
+        if not is_valid_vault_root(p):
+            raise VaultResolutionError(f"WIKI_VAULT 指定路径不是合法知识库（缺少 wiki/SCHEMA.md）：{p}")
+        return p
+
     cur = (start or Path.cwd()).resolve()
     if cur.is_file():
         cur = cur.parent
+
+    # Explicit .wiki-vault.json in CWD or its ancestors takes precedence over any legacy/backup wiki/ folder
+    for base in (cur, *cur.parents):
+        entry = _resolve_pointer_entry(base)
+        if entry is not None:
+            vp, _ = entry
+            if not is_valid_vault_root(vp):
+                raise VaultResolutionError(f".wiki-vault.json 指向无效知识库（缺少 wiki/SCHEMA.md）：{vp}")
+            return vp
+
     for candidate in (cur, *cur.parents):
-        if (candidate / "wiki" / "SCHEMA.md").is_file() or (
-            (candidate / "AGENTS.md").is_file() and (candidate / "wiki").is_dir()
-        ):
+        if is_valid_vault_root(candidate):
             return candidate
-    raise FileNotFoundError(
-        f"无法从 {cur} 向上定位知识库根目录（未找到 wiki/SCHEMA.md 或 AGENTS.md + wiki/）。"
+
+    eng_bases = (
+        [engine_root.resolve()]
+        if engine_root is not None
+        else [
+            Path(__file__).resolve().parent.parent,
+            Path(__file__).resolve().parent.parent.parent,
+        ]
     )
+    for eng_base in eng_bases:
+        entry = _resolve_pointer_entry(eng_base)
+        if entry is not None:
+            vp, _ = entry
+            if not is_valid_vault_root(vp):
+                raise VaultResolutionError(f".wiki-vault.json 指向无效知识库（缺少 wiki/SCHEMA.md）：{vp}")
+            return vp
+
+    raise VaultResolutionError(
+        f"无法从 {cur} 定位合法知识库（fail-closed：缺少 wiki/SCHEMA.md）。请传 --vault <Vault路径> 或设置 WIKI_VAULT。"
+    )
+
+
+def find_vault_root(start: Path | None = None) -> Path:
+    """Resolve the vault root containing wiki/SCHEMA.md (fail-closed wrapper)."""
+    return resolve_vault_root(start=start)
 
 
 def read_text_utf8(path: Path) -> str:
@@ -204,20 +289,142 @@ def is_content_wiki_page(path: Path, vault: Path) -> bool:
     return True
 
 
-def iter_content_wiki_pages(vault: Path) -> list[Path]:
-    """List all content Markdown pages under wiki/ sorted deterministically."""
-    wiki_dir = vault / "wiki"
+def scan_content_wiki_entries(vault: Path) -> list[tuple[Path, str, int, int]]:
+    """Scan content Markdown pages under wiki/ in a single os.scandir pass.
+
+    Returns deterministically sorted tuples of (resolved_path, rel_posix, mtime_ns, size).
+    """
+    wiki_dir = vault.resolve() / "wiki"
     if not wiki_dir.is_dir():
         return []
-    pages = [p for p in wiki_dir.rglob("*.md") if is_content_wiki_page(p, vault)]
-    pages.sort(key=lambda p: rel_posix(p, vault))
-    return pages
+
+    entries: list[tuple[Path, str, int, int]] = []
+    stack: list[tuple[Path, str]] = [(wiki_dir, "wiki")]
+    while stack:
+        cur_dir, prefix = stack.pop()
+        is_root_wiki = prefix == "wiki"
+        with os.scandir(cur_dir) as it:
+            for entry in it:
+                name = entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((Path(entry.path), f"{prefix}/{name}"))
+                    continue
+                if not name.lower().endswith(".md"):
+                    continue
+                if is_root_wiki and name in CONTROL_WIKI_FILES:
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                entries.append((Path(entry.path), f"{prefix}/{name}", int(st.st_mtime_ns), int(st.st_size)))
+
+    entries.sort(key=lambda item: item[1])
+    return entries
+
+
+def iter_content_wiki_pages(vault: Path) -> list[Path]:
+    """List all content Markdown pages under wiki/ sorted deterministically."""
+    return [page for page, _, _, _ in scan_content_wiki_entries(vault)]
+
+
+def set_runtime_dir_override(runtime_dir: Path | None) -> None:
+    """Set process-level runtime directory override (used by CLI --runtime-dir)."""
+    global _RUNTIME_OVERRIDE
+    _RUNTIME_OVERRIDE = runtime_dir.expanduser().resolve() if runtime_dir is not None else None
+
+
+def _matching_pointer_config(vault: Path) -> tuple[Path, dict[str, Any]] | None:
+    """Return (base_dir, cfg) only if a .wiki-vault.json pointer explicitly targets `vault`."""
+    vault_res = vault.resolve()
+    cwd_res = Path.cwd().resolve()
+    seen: set[Path] = set()
+    candidates = [
+        cwd_res,
+        *cwd_res.parents,
+        Path(__file__).resolve().parent.parent,
+        Path(__file__).resolve().parent.parent.parent,
+        vault_res,
+        *vault_res.parents,
+    ]
+    for base in candidates:
+        if base in seen:
+            continue
+        seen.add(base)
+        entry = _resolve_pointer_entry(base)
+        if entry is not None:
+            vp, cfg = entry
+            if vp == vault_res:
+                return base, cfg
+    return None
+
+
+def resolve_runtime_dir(vault: Path, cli_runtime: str | None = None) -> Path:
+    """Resolve runtime directory without polluting pure Vault when externalized.
+
+    Priority: cli_runtime > process override > WIKI_RUNTIME_DIR > matching .wiki-vault.json["runtime_dir"] > vault/.wiki-runtime.
+    """
+    if cli_runtime:
+        rt = Path(cli_runtime).expanduser().resolve()
+    elif _RUNTIME_OVERRIDE is not None:
+        rt = _RUNTIME_OVERRIDE
+    else:
+        env_rt = os.environ.get("WIKI_RUNTIME_DIR", "").strip()
+        if env_rt:
+            rt = Path(env_rt).expanduser().resolve()
+        else:
+            rt = None
+            matched = _matching_pointer_config(vault)
+            if matched is not None:
+                base, cfg = matched
+                if cfg.get("runtime_dir"):
+                    raw_rt = Path(str(cfg["runtime_dir"])).expanduser()
+                    rt = (base / raw_rt).resolve() if not raw_rt.is_absolute() else raw_rt.resolve()
+            if rt is None:
+                rt = vault.resolve() / ".wiki-runtime"
+    rt.mkdir(parents=True, exist_ok=True)
+    return rt
+
+
+def resolve_models_dir(vault: Path, runtime_dir: Path | None = None) -> Path:
+    """Resolve embedding model cache directory.
+
+    Priority: WIKI_MODELS_DIR > matching .wiki-vault.json["models_dir"] > existing vault/.wiki-runtime/models
+    > (%LOCALAPPDATA%/llm-wiki/models if runtime is externalized) > <runtime_dir>/models.
+    """
+    env_m = os.environ.get("WIKI_MODELS_DIR", "").strip()
+    if env_m:
+        mp = Path(env_m).expanduser().resolve()
+        mp.mkdir(parents=True, exist_ok=True)
+        return mp
+
+    matched = _matching_pointer_config(vault)
+    if matched is not None:
+        base, cfg = matched
+        if cfg.get("models_dir"):
+            raw_mp = Path(str(cfg["models_dir"])).expanduser()
+            mp = (base / raw_mp).resolve() if not raw_mp.is_absolute() else raw_mp.resolve()
+            mp.mkdir(parents=True, exist_ok=True)
+            return mp
+
+    legacy_models = vault.resolve() / ".wiki-runtime" / "models"
+    if legacy_models.is_dir():
+        return legacy_models
+
+    rt = runtime_dir or resolve_runtime_dir(vault)
+    is_external_runtime = rt.resolve() != (vault.resolve() / ".wiki-runtime")
+    if is_external_runtime:
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            mp = Path(local_app) / "llm-wiki" / "models"
+            mp.mkdir(parents=True, exist_ok=True)
+            return mp
+    mp = rt / "models"
+    mp.mkdir(parents=True, exist_ok=True)
+    return mp
 
 
 def _runtime_dir(vault: Path) -> Path:
-    rt = vault / ".wiki-runtime"
-    rt.mkdir(parents=True, exist_ok=True)
-    return rt
+    return resolve_runtime_dir(vault)
 
 
 def manifest_path(vault: Path) -> Path:
@@ -309,22 +516,45 @@ def archive_inbox(
         if digest and (vault / rel_path).is_file():
             existing_hashes[digest] = rel_path
 
+    # Disk SHA-256 fallback scan so rebuilt .wiki-runtime/manifest.json never breaks dedup
+    for rf in sorted(raw_sources.rglob("*")):
+        if not rf.is_file() or rf.name == ".gitkeep":
+            continue
+        rel_rf = rel_posix(rf, vault)
+        entry = sources_map.get(rel_rf)
+        digest = entry.get("sha256") if isinstance(entry, dict) else None
+        if not digest:
+            digest = sha256_file(rf)
+            sources_map[rel_rf] = {
+                "sha256": digest,
+                "size_bytes": rf.stat().st_size,
+                "archived_at": now_iso_local(),
+                "original_name": rf.name,
+            }
+        existing_hashes.setdefault(digest, rel_rf)
+
     candidates = (
         [p.resolve() for p in target_files]
         if target_files is not None
         else list_inbox_files(vault)
     )
 
+    vault_res = vault.resolve()
     archived: list[dict[str, Any]] = []
     skipped_duplicates: list[dict[str, Any]] = []
+    rel_updates_by_sha: dict[str, str] = {}
+    rel_updates_by_old: dict[str, str] = {}
 
     for src in candidates:
         if not src.is_file():
             continue
+        if not src.resolve().is_relative_to(vault_res):
+            raise ValueError(f"安全拒绝：待归档文件必须位于 Vault 目录内（请先放入 inbox/）：{src}")
+        old_rel = rel_posix(src, vault)
         digest = sha256_file(src)
         if digest in existing_hashes:
             skipped_duplicates.append({
-                "inbox_path": rel_posix(src, vault),
+                "inbox_path": old_rel,
                 "existing_raw_path": existing_hashes[digest],
                 "sha256": digest,
             })
@@ -340,6 +570,8 @@ def archive_inbox(
         shutil.move(str(src), str(dest))
 
         rel_dest = rel_posix(dest, vault)
+        rel_updates_by_sha[digest] = rel_dest
+        rel_updates_by_old[old_rel] = rel_dest
         sources_map[rel_dest] = {
             "sha256": digest,
             "size_bytes": dest.stat().st_size,
@@ -353,10 +585,27 @@ def archive_inbox(
             "size_bytes": dest.stat().st_size,
         })
 
+    updated_extracted_caches: list[str] = []
+    extracted_dir = vault / "raw" / "extracted"
+    if (rel_updates_by_sha or rel_updates_by_old) and extracted_dir.is_dir():
+        for ef in sorted(extracted_dir.glob("*.md")):
+            raw_ext = read_text_utf8(ef)
+            ext_meta, ext_body = parse_frontmatter(raw_ext)
+            if not ext_meta:
+                continue
+            ext_sha = str(ext_meta.get("sha256") or "")
+            ext_src = str(ext_meta.get("source_file") or "").replace("\\", "/")
+            new_src = rel_updates_by_sha.get(ext_sha) or rel_updates_by_old.get(ext_src)
+            if new_src and ext_src != new_src:
+                ext_meta["source_file"] = new_src
+                write_text_atomic(ef, render_frontmatter(ext_meta, ext_body))
+                updated_extracted_caches.append(rel_posix(ef, vault))
+
     save_manifest(vault, manifest)
     return {
         "archived": archived,
         "skipped_duplicates": skipped_duplicates,
+        "updated_extracted_caches": updated_extracted_caches,
         "remaining_inbox": [rel_posix(p, vault) for p in list_inbox_files(vault)],
     }
 
@@ -398,7 +647,7 @@ def rebuild_index(vault: Path) -> dict[str, Any]:
     lines = [
         "# 知识库索引（Index）",
         "",
-        "> 本文件由 `scripts/vault_ops.py` 自动确定性重建，请勿手动大段改写，也不要让 Agent 全量重写。",
+        "> 本文件由 `engine/scripts/vault_ops.py` 自动确定性重建，请勿手动大段改写，也不要让 Agent 全量重写。",
         f"> 最后重建：{now_iso_local()} ｜ 总页面数：{len(pages)}",
         "",
     ]
@@ -424,12 +673,25 @@ def rebuild_index(vault: Path) -> dict[str, Any]:
 
     content = "\n".join(lines).rstrip() + "\n"
     index_path = vault / "wiki" / "index.md"
+    if index_path.is_file():
+        existing_content = read_text_utf8(index_path)
+        norm_new = re.sub(r"^> 最后重建：.*$", "> 最后重建：<TS>", content, flags=re.MULTILINE)
+        norm_old = re.sub(r"^> 最后重建：.*$", "> 最后重建：<TS>", existing_content, flags=re.MULTILINE)
+        if norm_new == norm_old:
+            return {
+                "index_path": rel_posix(index_path, vault),
+                "total_pages": len(pages),
+                "counts": {k: len(v) for k, v in grouped.items() if v},
+                "sha256": sha256_text(existing_content),
+                "unchanged": True,
+            }
     new_sha = write_text_atomic(index_path, content)
     return {
         "index_path": rel_posix(index_path, vault),
         "total_pages": len(pages),
         "counts": {k: len(v) for k, v in grouped.items() if v},
         "sha256": new_sha,
+        "unchanged": False,
     }
 
 
@@ -483,13 +745,54 @@ def append_log(
 
 
 def git_checkpoint(vault: Path, message: str | None = None) -> dict[str, Any]:
-    """Create a Git checkpoint commit if there are workspace changes."""
-    if not (vault / ".git").exists():
-        return {"committed": False, "reason": "未检测到 .git 仓库。"}
+    """Create a Git commit checkpoint scoped strictly to managed paths inside Vault."""
+    vault_res = vault.resolve()
+    top_proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=str(vault_res),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    if top_proc.returncode != 0:
+        return {"committed": False, "reason": "未检测到 .git 仓库（Vault 未初始化 Git）。"}
+
+    repo_root = Path(top_proc.stdout.strip()).resolve()
+    try:
+        rel_vault = vault_res.relative_to(repo_root)
+    except ValueError:
+        return {"committed": False, "reason": "Vault 路径与 Git 仓库根不匹配，拒绝越界提交。"}
+
+    layout = "dual_repo" if rel_vault.as_posix() == "." else "monorepo_subdir"
+    if layout == "monorepo_subdir":
+        has_marker = (repo_root / ".wiki-monorepo").is_file()
+        tracked_wiki = subprocess.run(
+            ["git", "ls-files", "--", f"{rel_vault.as_posix()}/wiki"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        ).stdout.strip()
+        if not has_marker and not tracked_wiki:
+            return {
+                "committed": False,
+                "reason": (
+                    f"Vault（{vault_res}）自身未初始化 .git，且祖先仓库（{repo_root}）未声明 monorepo；"
+                    "为防误提交到无关父仓库已拒绝操作。"
+                ),
+            }
+
+    managed_paths: list[str] = []
+    for sub in ("wiki", "raw", "AGENTS.md"):
+        cand = vault_res / sub
+        if cand.exists():
+            managed_paths.append(cand.relative_to(repo_root).as_posix())
+    if not managed_paths:
+        return {"committed": False, "reason": "未找到受管知识库路径，跳过检查点提交。"}
 
     status_proc = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=str(vault),
+        ["git", "status", "--porcelain", "--", *managed_paths],
+        cwd=str(repo_root),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -497,11 +800,16 @@ def git_checkpoint(vault: Path, message: str | None = None) -> dict[str, Any]:
     if status_proc.returncode != 0:
         return {"committed": False, "reason": status_proc.stderr.strip()}
     if not status_proc.stdout.strip():
-        return {"committed": False, "reason": "工作区无变更，跳过检查点提交。"}
+        return {
+            "committed": False,
+            "reason": "受管知识库路径无变更，跳过检查点提交。",
+            "layout": layout,
+            "repo_root": str(repo_root),
+        }
 
     add_proc = subprocess.run(
-        ["git", "add", "-A"],
-        cwd=str(vault),
+        ["git", "add", "-A", "--", *managed_paths],
+        cwd=str(repo_root),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -511,15 +819,15 @@ def git_checkpoint(vault: Path, message: str | None = None) -> dict[str, Any]:
 
     commit_msg = message or f"wiki: checkpoint {now_iso_local()}"
     cmd = ["git"]
-    name_check = subprocess.run(["git", "config", "user.name"], cwd=str(vault), capture_output=True, text=True)
-    email_check = subprocess.run(["git", "config", "user.email"], cwd=str(vault), capture_output=True, text=True)
+    name_check = subprocess.run(["git", "config", "user.name"], cwd=str(repo_root), capture_output=True, text=True)
+    email_check = subprocess.run(["git", "config", "user.email"], cwd=str(repo_root), capture_output=True, text=True)
     if not name_check.stdout.strip() or not email_check.stdout.strip():
         cmd.extend(["-c", "user.name=Wiki Agent", "-c", "user.email=wiki-agent@local"])
-    cmd.extend(["commit", "-m", commit_msg])
+    cmd.extend(["commit", "-m", commit_msg, "--", *managed_paths])
 
     commit_proc = subprocess.run(
         cmd,
-        cwd=str(vault),
+        cwd=str(repo_root),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -529,7 +837,7 @@ def git_checkpoint(vault: Path, message: str | None = None) -> dict[str, Any]:
 
     rev_proc = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"],
-        cwd=str(vault),
+        cwd=str(repo_root),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -538,4 +846,7 @@ def git_checkpoint(vault: Path, message: str | None = None) -> dict[str, Any]:
         "committed": True,
         "commit_sha": rev_proc.stdout.strip(),
         "message": commit_msg,
+        "layout": layout,
+        "repo_root": str(repo_root),
+        "scoped_paths": managed_paths,
     }

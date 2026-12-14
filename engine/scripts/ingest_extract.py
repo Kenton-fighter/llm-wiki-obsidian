@@ -18,12 +18,14 @@ from typing import Any
 from bs4 import BeautifulSoup
 from PIL import Image
 
+from media_manager import render_page_for_review
 from vault_ops import (
     now_iso_local,
     parse_frontmatter,
     read_text_utf8,
     rel_posix,
     render_frontmatter,
+    resolve_runtime_dir,
     sha256_file,
     write_text_atomic,
 )
@@ -37,8 +39,21 @@ _RAPID_OCR_INSTANCE: Any = None
 
 
 def _safe_slug(name: str) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "-", name.strip()).strip("-")
+    cleaned = re.sub(r'[\\/:*?"<>|\s()（）\[\]{}]+', "-", name.strip()).strip("-")
     return cleaned[:60] or "doc"
+
+
+def join_cjk_wraps(text: str) -> str:
+    """Remove spurious line-wrap/cell-wrap spaces between adjacent CJK characters."""
+    return re.sub(r"(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])", "", text)
+
+
+def _recommended_mode(char_count: int) -> str:
+    if char_count < 12000:
+        return "single_step"
+    if char_count < 60000:
+        return "two_step"
+    return "section_chunked"
 
 
 def _get_rapidocr() -> Any:
@@ -83,62 +98,84 @@ def _extract_pdf_pymupdf(
     import pymupdf as fitz
     import pymupdf4llm
 
-    media_dir = vault / "wiki" / "media" / slug
-    media_dir.mkdir(parents=True, exist_ok=True)
-
-    md_text = pymupdf4llm.to_markdown(
-        str(path),
-        write_images=True,
-        image_path=str(media_dir),
-        image_format="png",
-    )
+    try:
+        chunks = pymupdf4llm.to_markdown(
+            str(path),
+            page_chunks=True,
+            write_images=False,
+            use_ocr=False,
+        )
+    except TypeError:
+        chunks = pymupdf4llm.to_markdown(
+            str(path),
+            page_chunks=True,
+            write_images=False,
+        )
 
     doc = fitz.open(str(path))
     ocr_pages: list[int] = []
-    ocr_sections: list[str] = []
+    visual_review_pages: list[int] = []
+    detected_figure_pages: list[int] = []
+    page_sections: list[str] = []
     rendered_files: list[str] = []
+    has_fallback_ocr = False
 
     try:
-        if use_ocr:
-            for idx in range(len(doc)):
-                page = doc[idx]
-                plain = re.sub(r"\s+", "", page.get_text("text") or "")
-                has_visuals = bool(page.get_images(full=True) or page.get_drawings())
-                if len(plain) < 30 and has_visuals:
-                    pix = page.get_pixmap(dpi=180)
-                    ocr_text = _run_rapidocr_bytes(pix.tobytes("png"))
-                    if ocr_text:
-                        page_no = idx + 1
-                        ocr_pages.append(page_no)
-                        ocr_sections.append(
-                            f"### 第 {page_no} 页 OCR 识别内容\n<!-- OCR page {page_no} -->\n\n{ocr_text}"
-                        )
+        for idx, chunk in enumerate(chunks):
+            meta_chunk = chunk.get("metadata") or {}
+            page_no = int(meta_chunk.get("page_number") or meta_chunk.get("page") or (idx + 1))
+            raw_chunk_text = str(chunk.get("text") or "")
+            page_text = join_cjk_wraps(raw_chunk_text).strip()
+
+            has_large_image = False
+            if 1 <= page_no <= len(doc):
+                page = doc[page_no - 1]
+                infos = page.get_image_info(xrefs=False)
+                has_large_image = any(
+                    inf.get("width", 0) >= 100 or inf.get("height", 0) >= 100
+                    for inf in infos
+                )
+                if has_large_image:
+                    detected_figure_pages.append(page_no)
+
+                if use_ocr and len(re.sub(r"\s+", "", page_text)) < 30:
+                    if page.get_images(full=True) or page.get_drawings():
+                        pix = page.get_pixmap(dpi=180)
+                        ocr_text = _run_rapidocr_bytes(pix.tobytes("png"))
+                        if ocr_text:
+                            has_fallback_ocr = True
+                            ocr_pages.append(page_no)
+                            page_text = (
+                                f"{page_text}\n\n<!-- OCR page {page_no} -->\n{ocr_text}".strip()
+                                if page_text
+                                else f"<!-- OCR page {page_no} -->\n{ocr_text}"
+                            )
+
+            if (
+                "<!-- Start of picture text -->" in raw_chunk_text
+                or "激活Windows" in page_text
+                or page_no in ocr_pages
+                or has_large_image
+            ):
+                visual_review_pages.append(page_no)
+
+            page_sections.append(f"<!-- page {page_no} -->\n\n{page_text}".strip())
 
         if render_pages:
-            for page_no in render_pages:
-                if 1 <= page_no <= len(doc):
-                    pix = doc[page_no - 1].get_pixmap(dpi=180)
-                    out_png = media_dir / f"page-{page_no}.png"
-                    pix.save(str(out_png))
-                    rendered_files.append(rel_posix(out_png, vault))
+            rendered_files = render_page_for_review(path, vault, slug, render_pages, dpi=180)
     finally:
         page_count = len(doc)
         doc.close()
 
-    if ocr_sections:
-        md_text = md_text.rstrip() + "\n\n## 本地 RapidOCR 补充识别\n\n" + "\n\n".join(ocr_sections)
-
-    extracted_images = [
-        rel_posix(p, vault) for p in sorted(media_dir.glob("*")) if p.is_file()
-    ]
-    if not extracted_images and media_dir.exists():
-        media_dir.rmdir()
+    md_text = "\n\n---\n\n".join(page_sections)
 
     return md_text, {
-        "extractor": "pymupdf4llm+rapidocr" if ocr_pages else "pymupdf4llm",
+        "extractor": "pymupdf4llm+rapidocr" if has_fallback_ocr else "pymupdf4llm",
         "page_count": page_count,
         "ocr_pages": ocr_pages,
-        "media_files": extracted_images,
+        "visual_review_pages": visual_review_pages,
+        "detected_figure_pages": detected_figure_pages,
+        "media_files": [],
         "rendered_pages": rendered_files,
     }
 
@@ -167,23 +204,23 @@ def _extract_pdf_mineru(path: Path, vault: Path, slug: str) -> tuple[str, dict[s
 
         md_file = md_files[0]
         md_text = read_text_utf8(md_file)
-        media_dir = vault / "wiki" / "media" / slug
-        media_files: list[str] = []
+        rt_images_dir = resolve_runtime_dir(vault) / "review-renders" / slug / "mineru-images"
+        rendered_images: list[str] = []
         img_dir = md_file.parent / "images"
         if img_dir.is_dir():
-            media_dir.mkdir(parents=True, exist_ok=True)
+            rt_images_dir.mkdir(parents=True, exist_ok=True)
             for img in sorted(img_dir.iterdir()):
                 if img.is_file():
-                    dest = media_dir / img.name
+                    dest = rt_images_dir / img.name
                     shutil.copy2(img, dest)
-                    media_files.append(rel_posix(dest, vault))
-                    md_text = md_text.replace(f"images/{img.name}", f"[[{slug}/{img.name}]]")
+                    rendered_images.append(str(dest))
+                    md_text = md_text.replace(f"images/{img.name}", f"review-renders/{slug}/mineru-images/{img.name}")
 
         return md_text, {
             "extractor": "mineru-pipeline",
             "ocr_pages": [],
-            "media_files": media_files,
-            "rendered_pages": [],
+            "media_files": [],
+            "rendered_pages": rendered_images,
         }
 
 
@@ -191,7 +228,10 @@ def _md_table(rows: list[list[str]]) -> str:
     if not rows:
         return ""
     width = max(len(r) for r in rows)
-    norm = [[str(c).replace("\n", " ").replace("|", "\\|").strip() for c in (r + [""] * (width - len(r)))] for r in rows]
+    norm = [
+        [join_cjk_wraps(str(c).replace("\n", " ").replace("|", "\\|").strip()) for c in (r + [""] * (width - len(r)))]
+        for r in rows
+    ]
     header = "| " + " | ".join(norm[0]) + " |"
     sep = "| " + " | ".join(["---"] * width) + " |"
     body = ["| " + " | ".join(r) + " |" for r in norm[1:]]
@@ -238,7 +278,7 @@ def _extract_docx(path: Path) -> str:
             t_md = _md_table(rows)
             if t_md:
                 blocks.append(t_md)
-    return "\n\n".join(blocks)
+    return join_cjk_wraps("\n\n".join(blocks))
 
 
 def _extract_pptx(path: Path) -> str:
@@ -391,6 +431,17 @@ def _extract_media(path: Path, vault: Path) -> str:
     ])
 
 
+def _find_existing_cache_by_sha(extracted_dir: Path, digest: str) -> Path | None:
+    """Return an existing extracted cache matching SHA-256 even if the source filename changed."""
+    if not extracted_dir.is_dir():
+        return None
+    for ef in sorted(extracted_dir.glob("*.md")):
+        meta, _ = parse_frontmatter(read_text_utf8(ef))
+        if str(meta.get("sha256") or "") == digest:
+            return ef
+    return None
+
+
 def extract_file(
     path: Path,
     vault: Path,
@@ -403,17 +454,26 @@ def extract_file(
     src = path.resolve()
     if not src.is_file():
         raise FileNotFoundError(f"待提取文件不存在：{src}")
+    if not src.is_relative_to(vault.resolve()):
+        raise ValueError(f"安全拒绝：待提取文件必须位于 Vault 目录内（请先放入 inbox/）：{src}")
 
     digest = sha256_file(src)
     slug = f"{_safe_slug(src.stem)}-{digest[:8]}"
     extracted_dir = vault / "raw" / "extracted"
     extracted_dir.mkdir(parents=True, exist_ok=True)
     cache_path = extracted_dir / f"{slug}.md"
+    if not cache_path.is_file():
+        by_sha = _find_existing_cache_by_sha(extracted_dir, digest)
+        if by_sha is not None:
+            cache_path = by_sha
 
-    if cache_path.is_file() and not force and not render_pages:
+    if cache_path.is_file() and not force:
         cached_text = read_text_utf8(cache_path)
         meta, body = parse_frontmatter(cached_text)
         char_count = int(meta.get("char_count", len(body)))
+        rendered_files: list[str] = []
+        if render_pages and src.suffix.lower() == ".pdf":
+            rendered_files = render_page_for_review(src, vault, cache_path.stem, render_pages, dpi=180)
         return {
             "source_path": rel_posix(src, vault),
             "extracted_path": rel_posix(cache_path, vault),
@@ -421,23 +481,27 @@ def extract_file(
             "cache_hit": True,
             "extractor": meta.get("extractor", "cached"),
             "char_count": char_count,
-            "recommended_mode": "single_step" if char_count < 3000 else "two_step",
+            "recommended_mode": _recommended_mode(char_count),
             "media_files": meta.get("media_files", []),
             "ocr_pages": meta.get("ocr_pages", []),
-            "rendered_pages": meta.get("rendered_pages", []),
+            "visual_review_pages": meta.get("visual_review_pages", []),
+            "detected_figure_pages": meta.get("detected_figure_pages", []),
+            "rendered_pages": rendered_files,
         }
 
     ext = src.suffix.lower()
-    extra_meta: dict[str, Any] = {"ocr_pages": [], "media_files": [], "rendered_pages": []}
+    extra_meta: dict[str, Any] = {
+        "ocr_pages": [],
+        "visual_review_pages": [],
+        "detected_figure_pages": [],
+        "media_files": [],
+        "rendered_pages": [],
+    }
 
     if ext == ".pdf":
         if pdf_backend == "mineru":
             body, extra_meta = _extract_pdf_mineru(src, vault, slug)
         else:
-            if pdf_backend == "auto" and shutil.which("mineru"):
-                # Default still uses fast pymupdf4llm unless user explicitly selects mineru,
-                # keeping extraction instant and predictable.
-                pass
             body, extra_meta = _extract_pdf_pymupdf(src, vault, slug, use_ocr=use_ocr, render_pages=render_pages)
     elif ext == ".docx":
         body = _extract_docx(src)
@@ -460,6 +524,18 @@ def extract_file(
     elif ext in HTML_EXTS:
         body = _html_to_text(read_text_utf8(src))
         extra_meta["extractor"] = "beautifulsoup4"
+    elif ext in {".md", ".markdown"}:
+        raw_md = read_text_utf8(src)
+        orig_meta, stripped_body = parse_frontmatter(raw_md)
+        if orig_meta:
+            body = stripped_body
+            for src_key, dst_key in (("title", "original_title"), ("source", "original_source"), ("published", "original_published")):
+                val = orig_meta.get(src_key)
+                if val is not None and str(val).strip():
+                    extra_meta[dst_key] = str(val).strip()
+        else:
+            body = raw_md
+        extra_meta["extractor"] = "text-utf8"
     elif ext in TEXT_EXTS or ext == "":
         body = read_text_utf8(src)
         extra_meta["extractor"] = "text-utf8"
@@ -467,7 +543,7 @@ def extract_file(
         raise ValueError(f"暂不支持的文件格式：{ext or '<无扩展名>'}（{src.name}）")
 
     char_count = len(body)
-    meta = {
+    meta: dict[str, Any] = {
         "source_file": rel_posix(src, vault),
         "sha256": digest,
         "format": ext.lstrip(".") or "text",
@@ -475,9 +551,13 @@ def extract_file(
         "char_count": char_count,
         "extracted_at": now_iso_local(),
         "ocr_pages": extra_meta.get("ocr_pages", []),
+        "visual_review_pages": extra_meta.get("visual_review_pages", []),
+        "detected_figure_pages": extra_meta.get("detected_figure_pages", []),
         "media_files": extra_meta.get("media_files", []),
-        "rendered_pages": extra_meta.get("rendered_pages", []),
     }
+    for k in ("original_title", "original_source", "original_published"):
+        if k in extra_meta:
+            meta[k] = extra_meta[k]
     write_text_atomic(cache_path, render_frontmatter(meta, body))
 
     return {
@@ -487,8 +567,10 @@ def extract_file(
         "cache_hit": False,
         "extractor": meta["extractor"],
         "char_count": char_count,
-        "recommended_mode": "single_step" if char_count < 3000 else "two_step",
+        "recommended_mode": _recommended_mode(char_count),
         "media_files": meta["media_files"],
         "ocr_pages": meta["ocr_pages"],
-        "rendered_pages": meta["rendered_pages"],
+        "visual_review_pages": meta["visual_review_pages"],
+        "detected_figure_pages": meta["detected_figure_pages"],
+        "rendered_pages": extra_meta.get("rendered_pages", []),
     }

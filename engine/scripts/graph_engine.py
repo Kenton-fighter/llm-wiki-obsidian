@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +14,12 @@ import networkx as nx
 
 from vault_ops import (
     extract_wikilinks,
-    iter_content_wiki_pages,
     parse_frontmatter,
     read_text_utf8,
     rel_posix,
+    resolve_runtime_dir,
+    scan_content_wiki_entries,
+    write_text_atomic,
 )
 
 W_DIRECT_LINK = 3.0
@@ -40,14 +44,36 @@ def _normalize_aliases(raw: Any) -> list[str]:
     return []
 
 
-def build_graph(vault: Path) -> tuple[nx.Graph, dict[str, dict[str, Any]]]:
-    """Build an undirected knowledge graph with 4-signal edge weights."""
-    pages = iter_content_wiki_pages(vault)
+def _graph_fingerprint(entries: list[tuple[Path, str, int, int]]) -> str:
+    payload = [[rel, mtime_ns, size] for _, rel, mtime_ns, size in entries]
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_graph(vault: Path, use_cache: bool = True) -> tuple[nx.Graph, dict[str, dict[str, Any]]]:
+    """Build an undirected knowledge graph with 4-signal edge weights (cached by file mtime/size)."""
+    entries = scan_content_wiki_entries(vault)
+    fp = _graph_fingerprint(entries)
+    cache_path = resolve_runtime_dir(vault) / "graph_cache.json"
+
+    if use_cache and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("fingerprint") == fp:
+                nodes_cached = cached.get("nodes") or {}
+                g_cached = nx.Graph()
+                for rel, info in nodes_cached.items():
+                    g_cached.add_node(rel, title=info["title"], doc_type=info["type"])
+                for u, v, data in cached.get("edges") or []:
+                    g_cached.add_edge(u, v, **data)
+                return g_cached, nodes_cached
+        except (OSError, json.JSONDecodeError, KeyError, TypeError):
+            pass
+
     nodes: dict[str, dict[str, Any]] = {}
     lookup: dict[str, str] = {}
 
-    for page in pages:
-        rel = rel_posix(page, vault)
+    for page, rel, _, _ in entries:
         text = read_text_utf8(page)
         meta, body = parse_frontmatter(text)
         title = str(meta.get("title") or page.stem).strip()
@@ -127,6 +153,17 @@ def build_graph(vault: Path) -> tuple[nx.Graph, dict[str, dict[str, Any]]]:
                 g[u][v]["adamic_adar"] = round(float(aa_val), 4)
                 g[u][v]["weight"] = round(float(g[u][v]["weight"]) + W_ADAMIC_ADAR * float(aa_val), 4)
 
+    if use_cache:
+        try:
+            payload = {
+                "fingerprint": fp,
+                "nodes": nodes,
+                "edges": [[u, v, dict(data)] for u, v, data in g.edges(data=True)],
+            }
+            write_text_atomic(cache_path, json.dumps(payload, ensure_ascii=False))
+        except OSError:
+            pass
+
     return g, nodes
 
 
@@ -157,7 +194,8 @@ def expand_from_seeds(
             continue
         for nbr in g.neighbors(cur):
             edge = g[cur][nbr]
-            step_score = cur_score * float(edge["weight"]) * (decay ** hop)
+            w_norm = min(1.0, float(edge["weight"]) / 10.0)
+            step_score = cur_score * w_norm * (decay ** (hop + 1))
             if nbr not in seed_set and step_score > best_scores.get(nbr, 0.0):
                 best_scores[nbr] = step_score
             if edge.get("direct_link"):
@@ -205,6 +243,20 @@ def get_node_neighbors(vault: Path, page_rel_path: str) -> dict[str, Any]:
         "degree": g.degree(page_rel_path),
         "neighbors": neighbors,
     }
+
+
+def _adjusted_rand_index(labels_a: list[int], labels_b: list[int]) -> float:
+    n = len(labels_a)
+    if n < 2:
+        return 1.0
+    comb = lambda x: x * (x - 1) / 2  # noqa: E731
+    cont = Counter(zip(labels_a, labels_b))
+    sum_ij = sum(comb(v) for v in cont.values())
+    sum_a = sum(comb(v) for v in Counter(labels_a).values())
+    sum_b = sum(comb(v) for v in Counter(labels_b).values())
+    expected = sum_a * sum_b / comb(n)
+    max_idx = (sum_a + sum_b) / 2
+    return 1.0 if max_idx == expected else (sum_ij - expected) / (max_idx - expected)
 
 
 def compute_insights(vault: Path) -> dict[str, Any]:
@@ -280,11 +332,11 @@ def compute_insights(vault: Path) -> dict[str, Any]:
     for u, v, data in g.edges(data=True):
         cross_comm = node_to_comm.get(u) != node_to_comm.get(v)
         cross_type = nodes[u]["type"] != nodes[v]["type"]
-        if cross_comm or cross_type:
+        if cross_comm:
             deg_u, deg_v = g.degree(u), g.degree(v)
             asymmetry = abs(deg_u - deg_v) / max(1, max(deg_u, deg_v))
             surprise_score = round(
-                (2.0 if cross_comm else 0.0)
+                2.0
                 + (1.0 if cross_type else 0.0)
                 + asymmetry
                 + (0.5 if data.get("direct_link") else 0.0),
@@ -299,12 +351,33 @@ def compute_insights(vault: Path) -> dict[str, Any]:
             })
     surprising.sort(key=lambda item: item["surprise_score"], reverse=True)
 
+    louvain_stability: dict[str, Any] = {"seeds": 0, "mean_ari": 1.0 if total_nodes < 2 else None, "reliable": False}
+    if total_edges > 0 and 2 <= total_nodes <= 300:
+        sorted_nodes = sorted(g.nodes())
+        parts: list[list[int]] = []
+        for s in (42, 43, 44, 45, 46):
+            comms = nx.community.louvain_communities(g, weight="weight", seed=s)
+            lab = {n: i for i, c in enumerate(comms) for n in c}
+            parts.append([lab[n] for n in sorted_nodes])
+        aris = [
+            _adjusted_rand_index(parts[i], parts[j])
+            for i in range(len(parts))
+            for j in range(i + 1, len(parts))
+        ]
+        mean_ari = sum(aris) / len(aris) if aris else 1.0
+        louvain_stability = {
+            "seeds": len(parts),
+            "mean_ari": round(mean_ari, 4),
+            "reliable": mean_ari >= 0.80 and total_nodes >= 15,
+        }
+
     return {
         "stats": {
             "nodes": total_nodes,
             "edges": total_edges,
             "communities": len(communities_info),
         },
+        "louvain_stability": louvain_stability,
         "communities": communities_info,
         "isolated_pages": isolated_pages,
         "sparse_communities": sparse_communities,

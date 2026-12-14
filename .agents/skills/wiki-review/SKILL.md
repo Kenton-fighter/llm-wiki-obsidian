@@ -14,7 +14,7 @@ description: 逐条处理 wiki/review.md 中记录的异步人工审阅事项（
 5. 收尾刷新：
    ```powershell
    $env:PYTHONUTF8 = "1"
-   uv run python scripts/wiki_cli.py index --json
-   uv run python scripts/wiki_cli.py log --action review --summary "处理审阅队列 N 条" --json
-   uv run python scripts/wiki_cli.py checkpoint -m "wiki: resolve review items" --json
+   uv run python engine/scripts/wiki_cli.py index --json
+   uv run python engine/scripts/wiki_cli.py log --action review --summary "处理审阅队列 N 条" --json
+   uv run python engine/scripts/wiki_cli.py checkpoint -m "wiki: resolve review items" --json
    ```

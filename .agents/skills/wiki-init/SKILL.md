@@ -14,11 +14,11 @@ description: 对话式初始化或调整知识库的「领域」「核心目的�
    - 偏好的场景模板是哪一种？（通用 / 科研文献 / 深度阅读 / 个人工程 / 商业分析）
 3. 根据用户回答，起草更新方案：
    - `wiki/PURPOSE.md` 中的核心定位、核心追问、研究边界
-   - `wiki/SCHEMA.md` 中的 `## 领域` 与 `## 标签体系`（保持扁平或两级以内的标签，如 `domain/...`、`topic/...`、`method/...`）
+   - `wiki/SCHEMA.md` 中的 `## 领域` 与 `## 标签体系`（统一使用扁平或两级以内的中文标签，如 `领域/...`、`专题/...`、`方法/...`、`状态/...`）
 4. **先向用户展示草稿确认**，确认后再写入两个文件。
 5. 运行日志与检查点：
    ```powershell
    $env:PYTHONUTF8 = "1"
-   uv run python scripts/wiki_cli.py log --action init --summary "初始化知识库领域与标签体系" --files wiki/PURPOSE.md wiki/SCHEMA.md --json
-   uv run python scripts/wiki_cli.py checkpoint -m "wiki: init domain and schema" --json
+   uv run python engine/scripts/wiki_cli.py log --action init --summary "初始化知识库领域与标签体系" --files wiki/PURPOSE.md wiki/SCHEMA.md --json
+   uv run python engine/scripts/wiki_cli.py checkpoint -m "wiki: init domain and schema" --json
    ```

@@ -5,13 +5,21 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Wiki runtime & local model/vector caches
+# Wiki runtime & local model/vector caches (kept outside vault/)
 .wiki-runtime/
+**/.wiki-runtime/
+
+# Local personal vault & pointer config (nested dual-repo: vault/ has its own .git)
+/vault/
+.wiki-vault.json
+
+# Private domain evaluation fixtures & results
+/engine/eval/
 
 # Obsidian workspace state (machine-specific)
-.obsidian/workspace.json
-.obsidian/workspace-mobile.json
-.obsidian/cache
+**/.obsidian/workspace.json
+**/.obsidian/workspace-mobile.json
+**/.obsidian/cache
 
 # OS junk
 Thumbs.db
