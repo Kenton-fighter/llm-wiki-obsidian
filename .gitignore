@@ -16,7 +16,8 @@ __pycache__/
 # Private domain evaluation fixtures & results
 /engine/eval/
 
-# Obsidian workspace state (machine-specific)
+# Obsidian workspace state (machine-specific) & accidental root .obsidian
+/.obsidian/
 **/.obsidian/workspace.json
 **/.obsidian/workspace-mobile.json
 **/.obsidian/cache
