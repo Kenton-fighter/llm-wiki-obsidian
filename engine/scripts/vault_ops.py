@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -432,7 +432,7 @@ def manifest_path(vault: Path) -> Path:
     return _runtime_dir(vault) / "manifest.json"
 
 
-def load_manifest(vault: Path) -> dict[str, Any]:
+def load_manifest(vault: Path, *, strict: bool = False) -> dict[str, Any]:
     """Load runtime manifest or return initialized defaults."""
     p = manifest_path(vault)
     if not p.is_file():
@@ -444,19 +444,26 @@ def load_manifest(vault: Path) -> dict[str, Any]:
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(data, dict):
+            if strict and any(not isinstance(data.get(k, {}), dict) for k in ("sources", "media")):
+                raise ConflictError("来源或媒体清单格式错误，请检查 manifest.json")
             data.setdefault("version", 1)
             data.setdefault("ingest_count", 0)
             data.setdefault("sources", {})
             return data
-    except (OSError, json.JSONDecodeError):
-        pass
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ConflictError("无法读取 manifest.json，请先修复清单") from exc
+    if strict:
+        raise ConflictError("manifest.json 必须是对象")
     return {"version": 1, "ingest_count": 0, "sources": {}}
 
 
-def save_manifest(vault: Path, data: dict[str, Any]) -> None:
+def save_manifest(vault: Path, data: dict[str, Any], *, before_write: Callable[[str], None] | None = None) -> None:
     """Atomically save .wiki-runtime/manifest.json."""
     p = manifest_path(vault)
     text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if before_write is not None:
+        before_write(text)
     write_text_atomic(p, text)
 
 
@@ -621,7 +628,7 @@ def _infer_page_type(path: Path, meta: dict[str, Any], vault: Path) -> str:
     return "other"
 
 
-def rebuild_index(vault: Path) -> dict[str, Any]:
+def rebuild_index(vault: Path, *, before_write: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Deterministically rebuild wiki/index.md from all content pages under wiki/."""
     pages = iter_content_wiki_pages(vault)
     grouped: dict[str, list[dict[str, str]]] = {t: [] for t, _, _ in WIKI_TYPE_ORDER}
@@ -685,6 +692,8 @@ def rebuild_index(vault: Path) -> dict[str, Any]:
                 "sha256": sha256_text(existing_content),
                 "unchanged": True,
             }
+    if before_write is not None:
+        before_write(content)
     new_sha = write_text_atomic(index_path, content)
     return {
         "index_path": rel_posix(index_path, vault),
