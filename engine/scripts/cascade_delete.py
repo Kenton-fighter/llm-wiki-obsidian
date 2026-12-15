@@ -15,7 +15,7 @@ from vault_ops import (
     extract_wikilinks,
     iter_content_wiki_pages,
     load_manifest,
-    manifest_path,
+    resolve_runtime_dir,
     parse_frontmatter,
     read_text_utf8,
     rebuild_index,
@@ -122,7 +122,7 @@ def _collect_media_impact(
     if not all_media:
         return [], []
 
-    manifest = load_manifest(vault)
+    manifest = load_manifest(vault, strict=True)
     media_manifest = manifest.get("media") or {}
     refs_surviving: set[str] = set()
     refs_deleted: set[str] = set()
@@ -166,7 +166,7 @@ def _plan(vault: Path, source_path: str) -> tuple[dict[str, Any], dict[str, str 
     raw_abs = vault / raw_rel
     raw_exists = raw_abs.is_file()
     raw_sha = sha256_file(raw_abs) if raw_exists else None
-    versions = {raw_rel: raw_sha, "@manifest": digest(manifest_path(vault)),
+    versions = {raw_rel: raw_sha, "@manifest": digest(resolve_runtime_dir(vault, create=False) / "manifest.json"),
                 "wiki/index.md": digest(vault / "wiki/index.md")}
     raw_stem = Path(raw_rel).stem.lower()
 
@@ -195,7 +195,8 @@ def _plan(vault: Path, source_path: str) -> tuple[dict[str, Any], dict[str, str 
         ptype = str(meta.get("type") or "").strip().lower()
         is_source_summary = ptype == "source" or rel.startswith("wiki/sources/")
         matches_by_source = raw_rel in sources_norm
-        matches_by_stem = is_source_summary and not sources_norm and p.stem.lower() == raw_stem
+        matches_by_stem = (is_source_summary and bool(meta) and "sources" not in meta
+                           and p.stem.lower() == raw_stem)
 
         if is_source_summary and (matches_by_source or matches_by_stem):
             remaining = [s for s in sources_norm if s != raw_rel]
@@ -273,7 +274,10 @@ def _rollback(vault: Path, journal: DeleteJournal) -> dict[str, Any]:
 
 def recover_cascade_delete(vault: Path) -> dict[str, Any]:
     with deletion_lock(vault) as folder:
-        return _rollback(vault, DeleteJournal(vault, folder))
+        journal = DeleteJournal(vault, folder)
+        if not folder.exists() and folder.with_name("delete-finished").exists():
+            return journal.cleanup_finished()
+        return _rollback(vault, journal)
 
 
 def apply_cascade_delete(
@@ -285,7 +289,7 @@ def apply_cascade_delete(
 ) -> dict[str, Any]:
     """Execute the cascade deletion plan safely and rebuild index + search DB."""
     with deletion_lock(vault) as folder:
-        if folder.exists():
+        if folder.exists() or folder.with_name("delete-finished").exists() or (vault / ".delete-pending").exists():
             raise ConflictError("存在未完成的删除，请先执行 delete --recover")
         plan, versions = _plan(vault, source_path)
         if expected_plan is not None and expected_plan != plan["plan_hash"]:
@@ -296,10 +300,11 @@ def apply_cascade_delete(
         journal.begin(plan["target_source"])
         try:
             result = _execute(vault, plan, use_vector, journal, versions)
+            journal.finish()
         except Exception:
-            _rollback(vault, journal)
+            if folder.exists():
+                _rollback(vault, journal)
             raise
-        journal.finish()
         return result
 
 
@@ -370,6 +375,7 @@ def _execute(vault: Path, plan: dict[str, Any], use_vector: bool, journal: Delet
             allow_shrink=True,
         )
         updated_pages.append(rel)
+        versions[rel] = sha256_text(proposed)
 
     # 3. Delete raw source, extracted cache, and exclusive media files (preserving shared media)
     deleted_files = [raw_rel, *plan["extracted_caches_to_delete"]]
@@ -378,6 +384,14 @@ def _execute(vault: Path, plan: dict[str, Any], use_vector: bool, journal: Delet
 
     media_dir = vault / "wiki" / "media"
     deleted_media = plan["media_to_delete"]
+    if deleted_media:
+        # A newly added reference can turn an exclusive image into a shared one.
+        surviving = {rel_posix(p, vault): sha256_file(p) for p in iter_content_wiki_pages(vault)}
+        expected = {k: v for k, v in versions.items()
+                    if k.startswith("wiki/") and k.lower().endswith(".md") and k != "wiki/index.md"
+                    and k not in delete_path_set}
+        if surviving != expected:
+            raise ConflictError("知识页已变化，请重新检查共享媒体")
     for mrel in deleted_media:
         remove(mrel)
         parent = (vault / mrel).parent

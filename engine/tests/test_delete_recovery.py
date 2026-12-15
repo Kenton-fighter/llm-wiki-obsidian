@@ -12,7 +12,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import cascade_delete as deletion
 from page_gateway import HEADING_ANCHOR, HTML_START
-from vault_ops import ConflictError, parse_frontmatter
+from vault_ops import ConflictError, manifest_path, parse_frontmatter
 
 SOURCE = "raw/sources/a.md"
 SUMMARY = "wiki/sources/a.md"
@@ -126,7 +126,7 @@ def test_interrupted_delete_blocks_apply_until_recovered(vault, monkeypatch):
 @pytest.mark.parametrize("failure", ["unlink", "manifest", "index", "search"])
 def test_failure_restores_affected_files(vault, failure, monkeypatch):
     populate(vault)
-    manifest = deletion.manifest_path(vault)
+    manifest = manifest_path(vault)
     original = b'{"sources":{"raw/sources/a.md":{}},"ingest_count":5}'
     manifest.write_bytes(original)
     before = snapshot(vault)
@@ -175,10 +175,163 @@ def test_recovery_preserves_later_human_edit(vault, monkeypatch):
 
 def test_malformed_manifest_stops_before_mutation(vault):
     populate(vault)
-    manifest = deletion.manifest_path(vault)
+    manifest = manifest_path(vault)
     manifest.write_bytes(b"{bad")
     before = snapshot(vault)
     with pytest.raises(ConflictError):
         deletion.apply_cascade_delete(vault, SOURCE, use_vector=False)
     assert snapshot(vault) == before
     assert manifest.read_bytes() == b"{bad"
+
+
+def test_preview_does_not_create_runtime_or_remove_shared_media(vault):
+    media = vault / "wiki/media/keep.webp"
+    media.write_bytes(b"image")
+    page = vault / SUMMARY
+    page.write_bytes(page.read_bytes() + NOTES.encode())
+    before = set(vault.rglob("*"))
+    deletion.plan_cascade_delete(vault, SOURCE)
+    assert set(vault.rglob("*")) == before
+    manifest = manifest_path(vault)
+    manifest.write_text(json.dumps({"media": {"wiki/media/keep.webp": {"sources": [SOURCE]}}}))
+    result = deletion.apply_cascade_delete(vault, SOURCE, use_vector=False)
+    assert "wiki/media/keep.webp" in result["media_retained_shared"]
+    assert media.read_bytes() == b"image"
+
+
+def test_recovery_can_retry_search_repair(vault, monkeypatch):
+    populate(vault)
+    before = snapshot(vault)
+    with monkeypatch.context() as patch:
+        def offline(*args, **kwargs):
+            raise OSError("offline")
+
+        patch.setattr(deletion, "update_search_index", offline)
+        with pytest.raises(ConflictError, match="--recover"):
+            deletion.apply_cascade_delete(vault, SOURCE, use_vector=False)
+    pending = snapshot(vault)
+    assert pending.pop(".delete-pending")
+    assert pending == before
+    assert deletion.recover_cascade_delete(vault)["recovered"]
+    assert snapshot(vault) == before
+
+
+def test_other_runtime_cannot_bypass_interruption(vault, monkeypatch):
+    other = vault / "raw/sources/b.md"
+    other.write_bytes(b"other")
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(deletion, "save_manifest", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        deletion.apply_cascade_delete(vault, SOURCE, use_vector=False)
+    monkeypatch.setenv("WIKI_RUNTIME_DIR", str(vault / "alternate"))
+    with pytest.raises(ConflictError):
+        deletion.apply_cascade_delete(vault, "raw/sources/b.md", use_vector=False)
+    assert other.read_bytes() == b"other"
+
+
+def test_new_media_reference_aborts_delete(vault, monkeypatch):
+    populate(vault)
+    page = vault / "wiki/new.md"
+    write = deletion.PageGateway.write_page
+
+    def add_reference(*args, **kwargs):
+        result = write(*args, **kwargs)
+        page.write_bytes(b"![[demo.webp]]")
+        return result
+
+    monkeypatch.setattr(deletion.PageGateway, "write_page", add_reference)
+    with pytest.raises(ConflictError):
+        deletion.apply_cascade_delete(vault, SOURCE, use_vector=False)
+    assert (vault / "wiki/media/demo.webp").is_file()
+    assert page.read_bytes() == b"![[demo.webp]]"
+
+
+def test_custom_page_and_malformed_sources(vault):
+    page = vault / "wiki/custom.md"
+    page.write_bytes(b"---\nsources: [raw/sources/a.md, raw/sources/b.md]\n---\nbody")
+    summary = vault / SUMMARY
+    summary.write_bytes(b"---\ntype: source\nsources: raw/sources/b.md\n---\nbody")
+    assert not deletion.plan_cascade_delete(vault, SOURCE)["pages_to_delete"]
+    deletion.apply_cascade_delete(vault, SOURCE, use_vector=False)
+    assert summary.is_file()
+    assert SOURCE.encode() not in page.read_bytes()
+
+
+def test_failed_commit_rolls_back(vault, monkeypatch):
+    before = snapshot(vault)
+    rename = Path.rename
+
+    def fail_once(path, target):
+        if path.name == "delete-pending":
+            monkeypatch.setattr(Path, "rename", rename)
+            raise PermissionError("commit")
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", fail_once)
+    with pytest.raises(PermissionError, match="commit"):
+        deletion.apply_cascade_delete(vault, SOURCE, use_vector=False)
+    assert snapshot(vault) == before
+
+
+def test_process_exit_and_cli_recovery(vault):
+    populate(vault)
+    before = snapshot(vault)
+    script = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import cascade_delete
+def stop(*args, **kwargs):
+    os._exit(41)
+cascade_delete.save_manifest = stop
+cascade_delete.apply_cascade_delete(Path(sys.argv[2]), sys.argv[3], use_vector=False)
+"""
+    child = subprocess.run([sys.executable, "-c", script, str(SCRIPTS), str(vault), SOURCE])
+    assert child.returncode == 41 and not (vault / SOURCE).exists()
+    assert cli(vault, "--recover")[0] == 0
+    assert snapshot(vault) == before
+
+
+def test_interrupted_cleanup_does_not_undo_committed_delete(vault, monkeypatch):
+    with monkeypatch.context() as patch:
+        def interrupt(self):
+            raise KeyboardInterrupt
+
+        patch.setattr(deletion.DeleteJournal, "cleanup_finished", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            deletion.apply_cascade_delete(vault, SOURCE, use_vector=False)
+    assert deletion.recover_cascade_delete(vault)["cleanup_only"]
+    assert not (vault / SOURCE).exists()
+    assert not (vault / ".delete-pending").exists()
+
+
+def test_old_cleanup_cannot_unlock_new_runtime(vault, monkeypatch):
+    other = vault / "raw/sources/b.md"
+    other.write_bytes(b"other")
+    with monkeypatch.context() as patch:
+        unlink = Path.unlink
+
+        def halt_cleanup(path, *args, **kwargs):
+            if path.suffix == ".bak":
+                raise KeyboardInterrupt
+            return unlink(path, *args, **kwargs)
+
+        patch.setattr(Path, "unlink", halt_cleanup)
+        with pytest.raises(KeyboardInterrupt):
+            deletion.apply_cascade_delete(vault, SOURCE, use_vector=False)
+    with monkeypatch.context() as patch:
+        patch.setenv("WIKI_RUNTIME_DIR", str(vault / "alternate"))
+
+        def halt_delete(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        patch.setattr(deletion, "save_manifest", halt_delete)
+        with pytest.raises(KeyboardInterrupt):
+            deletion.apply_cascade_delete(vault, "raw/sources/b.md", use_vector=False)
+    marker = vault / ".delete-pending"
+    active = marker.read_bytes()
+    assert deletion.recover_cascade_delete(vault)["cleanup_only"]
+    assert marker.read_bytes() == active

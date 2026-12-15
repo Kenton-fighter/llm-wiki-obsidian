@@ -37,4 +37,8 @@ description: 安全级联删除指定原始资料及其独占来源摘要页，�
 
 4. **中断或恢复冲突**
 
-   普通异常自动尝试回滚。若有未完成记录，暂停删除，用原 Vault 和原运行目录，确认恢复后运行 `uv run python engine/scripts/wiki_cli.py delete --recover --json`。以 `recovered` 为真确认恢复完成。若有人工新修改，保留当前文件和 `delete-pending/` 快照，报告冲突路径并请用户裁决。恢复会修复全文检索，向量按需重新运行 `index` 生成。
+   普通异常自动尝试回滚。若有未完成记录，暂停删除，用原 Vault 和原运行目录，确认恢复后运行 `uv run python engine/scripts/wiki_cli.py delete --recover --json`。
+
+   - `recovered: true` 表示已恢复原文件。若删除触及检索库，恢复时会修复全文检索，向量按需重新运行 `index` 生成。
+   - `cleanup_only: true` 表示操作已经提交或回滚，本次仅清理残留快照。核实目标文件状态后再汇报。
+   - 若有人工新修改，保留当前文件和 `delete-pending/` 快照，报告冲突路径并请用户裁决。

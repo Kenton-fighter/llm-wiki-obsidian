@@ -358,7 +358,7 @@ def _matching_pointer_config(vault: Path) -> tuple[Path, dict[str, Any]] | None:
     return None
 
 
-def resolve_runtime_dir(vault: Path, cli_runtime: str | None = None) -> Path:
+def resolve_runtime_dir(vault: Path, cli_runtime: str | None = None, *, create: bool = True) -> Path:
     """Resolve runtime directory without polluting pure Vault when externalized.
 
     Priority: cli_runtime > process override > WIKI_RUNTIME_DIR > matching .wiki-vault.json["runtime_dir"] > vault/.wiki-runtime.
@@ -381,7 +381,8 @@ def resolve_runtime_dir(vault: Path, cli_runtime: str | None = None) -> Path:
                     rt = (base / raw_rt).resolve() if not raw_rt.is_absolute() else raw_rt.resolve()
             if rt is None:
                 rt = vault.resolve() / ".wiki-runtime"
-    rt.mkdir(parents=True, exist_ok=True)
+    if create:
+        rt.mkdir(parents=True, exist_ok=True)
     return rt
 
 
@@ -434,7 +435,7 @@ def manifest_path(vault: Path) -> Path:
 
 def load_manifest(vault: Path, *, strict: bool = False) -> dict[str, Any]:
     """Load runtime manifest or return initialized defaults."""
-    p = manifest_path(vault)
+    p = resolve_runtime_dir(vault, create=False) / "manifest.json"
     if not p.is_file():
         return {
             "version": 1,
